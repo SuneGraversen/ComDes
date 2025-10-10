@@ -313,9 +313,9 @@ let step (m:mach) : unit =
       | (Addq, [src; dst]) -> (
           let (read_src, _) = operand_handler src in
           let (read_dst, write_dst) = operand_handler dst in
-          let res = Int64.add (read_dst ()) (read_src ()) in
           let src_val = read_src () in
           let dst_val = read_dst () in
+          let res = Int64.add dst_val src_val in
           write_dst res;
           (* handle overflow / flag setting after in case we throw exceptions in writing*)
           let overflow = 
@@ -327,15 +327,76 @@ let step (m:mach) : unit =
       | (Subq, [src; dst]) -> (
           let (read_src, _) = operand_handler src in
           let (read_dst, write_dst) = operand_handler dst in
-          let res = Int64.sub (read_dst ()) (read_src ()) in
           let src_val = read_src () in
           let dst_val = read_dst () in
+          let res = Int64.sub dst_val src_val in
           write_dst res;
           let overflow = 
             (src_val < 0L && dst_val > 0L && res < 0L) ||
             (src_val > 0L && dst_val < 0L && res > 0L)
           in
           handle_art res overflow;
+      )
+      | (Imulq, [src; dst]) -> (
+          let (read_src, _) = operand_handler src in
+          let (read_dst, write_dst) = operand_handler dst in
+          let src_val = read_src () in
+          let dst_val = read_dst () in
+          let res = Int64.mul dst_val src_val in
+          (* check overflow by division testing*)
+          if src_val <> 0L && Int64.div res src_val <> dst_val then
+            (* note all is undefined except overflow, so just ignore them*)
+            m.flags.fo <- true
+          else
+            m.flags.fo <- false;
+          write_dst res
+      )
+      | (Notq, [dst]) -> (
+        let (read_dst, write_dst) = operand_handler dst in
+        let read_val = read_dst () in
+        write_dst (Int64.logxor read_val (Int64.neg (1L))); 
+        m.flags.fo <- false
+      )
+      | (Andq, [src; dst]) -> (
+        let (read_dst, write_dst) = operand_handler dst in
+        let (read_src, _) = operand_handler src in
+        write_dst (Int64.logand (read_src ()) (read_dst ()));
+        m.flags.fo <- false
+      )
+      | (Orq, [src; dst]) -> (
+        let (read_dst, write_dst) = operand_handler dst in
+        let (read_src, _) = operand_handler src in
+        write_dst (Int64.logor (read_src ()) (read_dst ()));
+        m.flags.fo <- false
+      )
+      | (Xorq, [src; dst]) -> (
+        let (read_dst, write_dst) = operand_handler dst in
+        let (read_src, _) = operand_handler src in
+        write_dst (Int64.logxor (read_src ()) (read_dst ()));
+        m.flags.fo <- false
+      )
+      | (Sarq, [src; dst]) -> (
+        match src with
+            | Imm _ -> ()
+            | Reg Rcx -> ()
+            | _ -> (
+              if !debug_simulator then
+                print_endline "Attempted Sarq with illegal operands";
+              raise X86lite_segfault
+            );
+        let (read_src, _) = operand_handler src in
+        let (read_dst, write_dst) = operand_handler dst in
+        let (src_val, dst_val) = (read_src (), read_dst ()) in 
+        let res = (Int64.shift_right dst_val @@ Int64.to_int src_val) in
+        (*if src_val <> 0L then begin
+          (
+            let old_fo = m.flags.fo in
+            handle_art res old_fo;
+          );
+          
+          (* we cant use general function*)
+        end*)
+        write_dst res
       )
       | _ -> failwith ("exec_ins: unimplemented instruction " ^ X86.string_of_ins instr)
     in
