@@ -155,7 +155,9 @@ let interp_cnd {fo; fs; fz} : cnd -> bool = fun x ->
 (* Maps an X86lite address into Some OCaml array index,
    or None if the address is not within the legal address space. *)
 let map_addr (addr:quad) : int option =
-failwith "map_addr not implemented"
+  if Int64.sub addr mem_bot < 0L ||
+     Int64.sub addr mem_top >= 0L then None
+  else Some (Int64.to_int (Int64.sub addr mem_bot))
 
 (* Simulates one step of the machine:
     - fetch the instruction at %rip
@@ -164,8 +166,143 @@ failwith "map_addr not implemented"
     - update the registers and/or memory appropriately
     - set the condition flags
 *)
+
 let step (m:mach) : unit =
-failwith "step unimplemented"
+  let read_from_mem (addr: quad) : int64 =
+    match map_addr addr with
+      | Some off -> 
+          let bytes_of_mem : sbyte list = Array.to_list @@ Array.sub m.mem off 8 in
+          int64_of_sbytes bytes_of_mem
+      | None -> raise X86lite_segfault
+  in
+
+  let write_to_mem (addr: quad) (value: int64) : unit =
+    match map_addr addr with
+      | Some off -> 
+          let bytes_of_val : sbyte array = Array.of_list @@ sbytes_of_int64 value in
+          (* our mem model is sbyte array*)
+          Array.blit bytes_of_val 0 m.mem off 8;
+          ()
+      | None -> raise X86lite_segfault
+  in
+
+  let op_to_mem (oper: operand) : quad =
+    match oper with
+        Imm (Lit i) -> i
+      | Ind1 (Lit i) -> (
+          match map_addr i with
+            | Some off -> Int64.of_int off
+            | _ -> raise X86lite_segfault
+        )
+      | Ind2 r -> (
+          match map_addr m.regs.(rind r) with
+            | Some off -> Int64.of_int off
+            | _ -> raise X86lite_segfault
+        )
+      | Ind3 (Lit i, r) -> (
+          match map_addr (Int64.add i m.regs.(rind r)) with
+            | Some off -> Int64.of_int off
+            | _ -> raise X86lite_segfault
+      )
+      | _ -> failwith "op_to_mem: unimplemented operand"
+  in
+
+  (* returns read and write func to operands*)
+  let operand_handler (oper: operand) : (unit -> int64) * (int64 -> unit) =
+    match oper with
+      | Reg r -> 
+          let read_reg () = m.regs.(rind r) in
+          let write_reg v = m.regs.(rind r) <- v in
+          (read_reg, write_reg)
+      | Imm (Lit i) -> 
+          let read_imm () = i in
+          let write_imm _ = (
+            if !debug_simulator then
+              print_endline "warning: tried to write to an immediate value";
+            raise X86lite_segfault) in
+          (read_imm, write_imm)
+      | Ind1 (Lit addr) -> 
+          let read_mem () = read_from_mem addr in
+          let write_mem v = write_to_mem addr v in
+          (read_mem, write_mem)
+      | Ind2 r -> 
+          let addr = m.regs.(rind r) in
+          let read_mem () = read_from_mem addr in
+          let write_mem v = write_to_mem addr v in
+          (read_mem, write_mem)
+      | Ind3 (Lit offset, r) -> 
+          let addr = Int64.add offset m.regs.(rind r) in
+          let read_mem () = read_from_mem addr in
+          let write_mem v = write_to_mem addr v in
+          (read_mem, write_mem)
+      | _ -> failwith "operand_handler: illegal operation"
+  in
+
+  let exec_ins (instr: ins) : unit =
+    match instr with
+      | (Pushq, [Reg pushReg]) -> (
+        m.regs.(rind Rsp) <- Int64.sub m.regs.(rind Rsp) 8L;
+        let rsp_offset = map_addr (m.regs.(rind Rsp)) in
+        match rsp_offset with
+          | Some off -> 
+              let bytes_of_reg : sbyte array = Array.of_list @@ sbytes_of_int64 m.regs.(rind pushReg) in
+              (* our mem model is sbyte array*)
+              Array.blit bytes_of_reg 0 m.mem off 8;
+              ()
+          | None -> raise X86lite_segfault
+      )
+      | (Popq, [Reg popReg]) -> (
+        let rsp_offset = map_addr (m.regs.(rind Rsp)) in
+        match rsp_offset with
+          | Some off -> 
+              let bytes_of_mem : sbyte list = Array.to_list @@ Array.sub m.mem off 8 in
+              m.regs.(rind popReg) <- int64_of_sbytes bytes_of_mem;
+              m.regs.(rind Rsp) <- Int64.add m.regs.(rind Rsp) 8L;
+              ()
+          | None -> raise X86lite_segfault
+      )
+      | (Movq, ops) -> (
+        (* match operands*)
+        match ops with
+          | [src; dst] -> (
+              let (read_src, _) = operand_handler src in
+              let (_, write_dst) = operand_handler dst in
+              write_dst (read_src ())
+            )
+          | _ -> (
+            if !debug_simulator then
+              print_endline "error: movq instruction has invalid operands";
+            raise X86lite_segfault)
+      )
+      | (Leaq, ops) -> (
+        match ops with
+            [Ind1 (Lit addr); Reg reg] -> 
+                m.regs.(rind reg) <- addr
+          | [Ind2 r; Reg reg] -> 
+              m.regs.(rind reg) <- m.regs.(rind r)
+          | [Ind3 (Lit offset, r); Reg reg] ->
+              m.regs.(rind reg) <- Int64.add offset m.regs.(rind r)
+          | _ -> (
+            if !debug_simulator then
+              print_endline "error: leaq instruction has invalid operands";
+            raise X86lite_segfault)
+      )
+      | _ -> failwith ("exec_ins: unimplemented instruction " ^ X86.string_of_ins instr)
+    in
+
+  let rip_offset = map_addr (m.regs.(rind Rip)) in
+  match rip_offset with
+    | Some off -> (
+        match m.mem.(off) with
+          | InsB0 ins -> 
+            if !debug_simulator then
+              print_endline @@ "Executing: " ^ X86.string_of_ins ins;
+            exec_ins ins;
+            m.regs.(rind Rip) <- Int64.add m.regs.(rind Rip) ins_size
+          | _ -> (* we have an in-range addr, but not offset to an instruction*)
+            raise X86lite_segfault
+          )
+    | None -> raise X86lite_segfault
 
 (* Runs the machine until the rip register reaches a designated
    memory address. Returns the contents of %rax when the 
