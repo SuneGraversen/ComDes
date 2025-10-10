@@ -314,11 +314,11 @@ let step (m:mach) : unit =
           let (read_src, _) = operand_handler src in
           let (read_dst, write_dst) = operand_handler dst in
           let res = Int64.add (read_dst ()) (read_src ()) in
+          let src_val = read_src () in
+          let dst_val = read_dst () in
           write_dst res;
           (* handle overflow / flag setting after in case we throw exceptions in writing*)
           let overflow = 
-            let src_val = read_src () in
-            let dst_val = read_dst () in
             (src_val > 0L && dst_val > 0L && res < 0L) ||
             (src_val < 0L && dst_val < 0L && res > 0L)
           in
@@ -328,10 +328,10 @@ let step (m:mach) : unit =
           let (read_src, _) = operand_handler src in
           let (read_dst, write_dst) = operand_handler dst in
           let res = Int64.sub (read_dst ()) (read_src ()) in
+          let src_val = read_src () in
+          let dst_val = read_dst () in
           write_dst res;
           let overflow = 
-            let src_val = read_src () in
-            let dst_val = read_dst () in
             (src_val < 0L && dst_val > 0L && res < 0L) ||
             (src_val > 0L && dst_val < 0L && res > 0L)
           in
