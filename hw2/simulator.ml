@@ -237,26 +237,37 @@ let step (m:mach) : unit =
           (read_mem, write_mem)
       | _ -> failwith "operand_handler: illegal operation"
   in
+  
+  (* update flags based on result*)
+  let handle_art (res: int64) (overflow: bool) : unit =
+    m.flags.fz <- (res = 0L);
+    m.flags.fs <- (res < 0L);
+    m.flags.fo <- overflow
+    (* overflow should only happen on addition with 2 positive or negaitve numbers and opposite result
+    we can express everything as addition *)
+    in
 
-  let exec_ins (instr: ins) : unit =
+  let rec exec_ins (instr: ins) : unit =
     match instr with
-      | (Pushq, [Reg pushReg]) -> (
+      | (Pushq, [dst]) -> (
         m.regs.(rind Rsp) <- Int64.sub m.regs.(rind Rsp) 8L;
+        let (read_reg, _) = operand_handler dst in
         let rsp_offset = map_addr (m.regs.(rind Rsp)) in
         match rsp_offset with
           | Some off -> 
-              let bytes_of_reg : sbyte array = Array.of_list @@ sbytes_of_int64 m.regs.(rind pushReg) in
+              let bytes_of_reg : sbyte array = Array.of_list @@ sbytes_of_int64 (read_reg ()) in
               (* our mem model is sbyte array*)
               Array.blit bytes_of_reg 0 m.mem off 8;
               ()
           | None -> raise X86lite_segfault
       )
-      | (Popq, [Reg popReg]) -> (
+      | (Popq, [reg]) -> (
         let rsp_offset = map_addr (m.regs.(rind Rsp)) in
+        let ( _, write_reg) = operand_handler reg in
         match rsp_offset with
           | Some off -> 
               let bytes_of_mem : sbyte list = Array.to_list @@ Array.sub m.mem off 8 in
-              m.regs.(rind popReg) <- int64_of_sbytes bytes_of_mem;
+              write_reg @@ int64_of_sbytes bytes_of_mem;
               m.regs.(rind Rsp) <- Int64.add m.regs.(rind Rsp) 8L;
               ()
           | None -> raise X86lite_segfault
@@ -286,6 +297,45 @@ let step (m:mach) : unit =
             if !debug_simulator then
               print_endline "error: leaq instruction has invalid operands";
             raise X86lite_segfault)
+      )
+      | (Incq, [src]) -> ( (*Incq is just addition with 1*)
+          exec_ins (Addq, [src; Imm (Lit 1L)])
+      )
+      | (Decq, [src]) -> (
+        exec_ins (Subq, [src; Imm (Lit 1L)])
+      )
+      | (Negq, src) -> (
+          let (read_src, write_src) = operand_handler (List.hd src) in
+          let res = Int64.neg (read_src ()) in
+          write_src res;
+          handle_art res (read_src () = Int64.min_int)
+      )
+      | (Addq, [src; dst]) -> (
+          let (read_src, _) = operand_handler src in
+          let (read_dst, write_dst) = operand_handler dst in
+          let res = Int64.add (read_dst ()) (read_src ()) in
+          write_dst res;
+          (* handle overflow / flag setting after in case we throw exceptions in writing*)
+          let overflow = 
+            let src_val = read_src () in
+            let dst_val = read_dst () in
+            (src_val > 0L && dst_val > 0L && res < 0L) ||
+            (src_val < 0L && dst_val < 0L && res > 0L)
+          in
+          handle_art res overflow;
+      )
+      | (Subq, [src; dst]) -> (
+          let (read_src, _) = operand_handler src in
+          let (read_dst, write_dst) = operand_handler dst in
+          let res = Int64.sub (read_dst ()) (read_src ()) in
+          write_dst res;
+          let overflow = 
+            let src_val = read_src () in
+            let dst_val = read_dst () in
+            (src_val < 0L && dst_val > 0L && res < 0L) ||
+            (src_val > 0L && dst_val < 0L && res > 0L)
+          in
+          handle_art res overflow;
       )
       | _ -> failwith ("exec_ins: unimplemented instruction " ^ X86.string_of_ins instr)
     in
