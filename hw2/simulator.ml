@@ -539,7 +539,62 @@ exception Redefined_sym of lbl
   HINT: List.fold_left and List.fold_right are your friends.
  *)
 let assemble (p:prog) : exec =
-failwith "assemble unimplemented"
+  let len_of_data (x: data) =
+    match x with
+      | Quad (Lit _) -> 8
+      | Asciz s -> String.length s + 1
+      | Quad (Lbl _) -> invalid_arg "assemble: tried to serialize a label!"
+  in
+
+  let offset_sum (x: int list) (init: int64) : int list =
+    let sum = ref init in
+    List.map (fun x -> sum := Int64.add !sum (Int64.of_int x); Int64.to_int !sum - x) x
+  in
+  let text_segments : elem list =
+    List.filter (fun x -> match x.asm with
+      Text _ -> true
+      | Data _ -> false) p in
+  let data_segments : elem list =
+    List.filter (fun x -> match x.asm with
+      Text _ -> false
+      | Data _ -> true) p in
+
+  let text_lengths: int list =
+    List.map (fun x -> match x.asm with
+      Text in_list -> Int64.to_int ins_size * List.length in_list
+      | Data _ -> raise X86lite_segfault) text_segments in
+    
+  let data_lengths : int list =
+    List.map (fun x -> match x.asm with
+      Text _ -> raise X86lite_segfault
+      | Data in_list -> List.fold_left (fun acc x -> acc + len_of_data x) 0 in_list
+    ) data_segments in
+  let text_offset = mem_bot in
+  let data_offset = List.fold_left (fun acc x -> Int64.add acc (Int64.of_int x)) text_offset text_lengths in
+  let offset_text_blocks = offset_sum text_lengths text_offset in
+  let offset_data_blocks = offset_sum data_lengths data_offset in
+  let text_offset_pairs = List.combine text_segments offset_text_blocks in
+  let data_offset_pairs = List.combine data_segments offset_data_blocks in
+  let offset_to_pairs ((x, offset): (elem * int)): (lbl * int) =
+    (x.lbl, offset) in
+  let lblhash = Hashtbl.of_seq (
+    List.to_seq (
+      List.map offset_to_pairs text_offset_pairs @ 
+      List.map offset_to_pairs data_offset_pairs)) in
+  (* use this hashtable to resolve labels to offsets*)
+
+  (* possibly use below to list.map over the ins_list to remove all label imm arguments
+  let resolve_blocks (x: elem) : elem =
+      {
+        lbl = x.lbl;
+        global = x.global;
+        asm = match x.asm with 
+          Data _ -> raise X86lite_segfault
+          | Text ins_list -> (
+            )
+      } in*)
+
+  failwith "assemble unimplemented"
 
 (* Convert an object file into an executable machine state. 
     - allocate the mem array
