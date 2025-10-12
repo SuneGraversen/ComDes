@@ -188,7 +188,6 @@ let step (m:mach) : unit =
 
   let op_to_mem (oper: operand) : quad =
     match oper with
-        Imm (Lit i) -> i
       | Ind1 (Lit i) -> (
           match map_addr i with
             | Some off -> Int64.of_int off
@@ -238,6 +237,11 @@ let step (m:mach) : unit =
       | _ -> failwith "operand_handler: illegal operation"
   in
   
+let top_two_bits (arg: int64) : int64 =
+    Int64.logand (Int64.shift_right arg 62) 3L in
+
+let most_sig_bit (arg: int64) : int64 =
+    Int64.logand (Int64.shift_right arg 63) 1L in
   (* update flags based on result*)
   let handle_art (res: int64) (overflow: bool) : unit =
     m.flags.fz <- (res = 0L);
@@ -332,8 +336,9 @@ let step (m:mach) : unit =
           let res = Int64.sub dst_val src_val in
           write_dst res;
           let overflow = 
-            (src_val < 0L && dst_val > 0L && res < 0L) ||
-            (src_val > 0L && dst_val < 0L && res > 0L)
+            (src_val < 0L && dst_val > 0L && res > 0L) ||
+            (src_val > 0L && dst_val < 0L && res < 0L) ||
+            (src_val = Int64.min_int)
           in
           handle_art res overflow;
       )
@@ -354,26 +359,28 @@ let step (m:mach) : unit =
       | (Notq, [dst]) -> (
         let (read_dst, write_dst) = operand_handler dst in
         let read_val = read_dst () in
-        write_dst (Int64.logxor read_val (Int64.neg (1L))); 
-        m.flags.fo <- false
+        write_dst (Int64.logxor read_val (Int64.neg (1L))) 
       )
       | (Andq, [src; dst]) -> (
         let (read_dst, write_dst) = operand_handler dst in
         let (read_src, _) = operand_handler src in
-        write_dst (Int64.logand (read_src ()) (read_dst ()));
-        m.flags.fo <- false
+        let res = (Int64.logand (read_src ()) (read_dst ())) in
+        handle_art res false;
+        write_dst res
       )
       | (Orq, [src; dst]) -> (
         let (read_dst, write_dst) = operand_handler dst in
         let (read_src, _) = operand_handler src in
-        write_dst (Int64.logor (read_src ()) (read_dst ()));
-        m.flags.fo <- false
+        let res = (Int64.logor (read_src ()) (read_dst ())) in
+        handle_art res false;
+        write_dst res
       )
       | (Xorq, [src; dst]) -> (
         let (read_dst, write_dst) = operand_handler dst in
         let (read_src, _) = operand_handler src in
-        write_dst (Int64.logxor (read_src ()) (read_dst ()));
-        m.flags.fo <- false
+        let res = (Int64.logxor (read_src ()) (read_dst ())) in
+        handle_art res false;
+        write_dst res
       )
       | (Sarq, [src; dst]) -> (
         match src with
@@ -388,15 +395,94 @@ let step (m:mach) : unit =
         let (read_dst, write_dst) = operand_handler dst in
         let (src_val, dst_val) = (read_src (), read_dst ()) in 
         let res = (Int64.shift_right dst_val @@ Int64.to_int src_val) in
-        (*if src_val <> 0L then begin
-          (
+        if src_val <> 0L then (
             let old_fo = m.flags.fo in
             handle_art res old_fo;
-          );
-          
-          (* we cant use general function*)
-        end*)
+            m.flags.fo <- (if src_val = 1L then false else old_fo)
+          (* we cant use general function*));
         write_dst res
+      )
+      | (Shlq, [src; dst]) -> (
+        (*match src with
+            | Imm _ -> ()
+            | Reg Rcx -> ()
+            | _ -> (
+              if !debug_simulator then
+                print_endline "Attempted Shlq with illegal operands";
+              raise X86lite_segfault
+            );*)
+        let (read_src, _) = operand_handler src in
+        let (read_dst, write_dst) = operand_handler dst in
+        let (src_val, dst_val) = (read_src (), read_dst ()) in 
+        let res = (Int64.shift_left dst_val @@ Int64.to_int src_val) in
+        if src_val <> 0L then (
+            let old_fo = m.flags.fo in
+            handle_art res old_fo;
+            m.flags.fo <- (if src_val = 1L then (
+              (if top_two_bits dst_val = top_two_bits res then false else true)
+            ) else old_fo)
+          (* we cant use general function*));
+        write_dst res
+      )
+      | (Shrq, [src; dst]) -> (
+        match src with
+            | Imm _ -> ()
+            | Reg Rcx -> ()
+            | _ -> (
+              if !debug_simulator then
+                print_endline "Attempted Shlq with illegal operands";
+              raise X86lite_segfault
+            );
+        let (read_src, _) = operand_handler src in
+        let (read_dst, write_dst) = operand_handler dst in
+        let (src_val, dst_val) = (read_src (), read_dst ()) in 
+        let res = (Int64.shift_right_logical dst_val @@ Int64.to_int src_val) in
+        if src_val <> 0L then (
+            m.flags.fs <- most_sig_bit dst_val = 1L;
+            m.flags.fz <- res = 0L;
+            m.flags.fo <- (if src_val = 1L then (most_sig_bit dst_val = 1L) else m.flags.fo)
+          (* we cant use general function*));
+        write_dst res
+      )
+      | (Set condition, [dst]) -> (
+        let cond_eval = interp_cnd m.flags condition in
+        let (read_dst, write_dst) = operand_handler dst in
+        if cond_eval then
+          write_dst (Int64.logor (read_dst ()) (1L))
+        else
+          write_dst (Int64.logand (read_dst ()) (-2L))
+      )
+      | (Cmpq, [src; dst]) -> (
+          let (read_dst, write_dst) = operand_handler dst in
+          let dst_val = read_dst () in
+          exec_ins (Subq, [src; dst]);
+          (* restore dst value*)
+          write_dst dst_val 
+      )
+      | (Jmp, [src]) -> (
+          let (read_src, _) = operand_handler src in
+          (* remove ins-size since we increase those afterwards*)
+          m.regs.(rind Rip) <- Int64.sub (read_src ()) ins_size
+      )
+      | (J condition, [src]) -> (
+          let cond_eval = interp_cnd m.flags condition in
+          if cond_eval then
+            let (read_src, _) = operand_handler src in
+            m.regs.(rind Rip) <- Int64.sub (read_src ()) ins_size
+          else ()
+      )
+      | (Callq, [src]) -> (
+          let ret_addr = Int64.add m.regs.(rind Rip) ins_size in
+          m.regs.(rind Rsp) <- Int64.sub m.regs.(rind Rsp) 8L;
+          let (_, write_stk) = operand_handler (Ind2 Rsp) in
+          write_stk ret_addr; (* write return addr to stack*)
+          exec_ins (Jmp, [src])
+      )
+      | (Retq, []) -> (
+          let (read_stk, _) = operand_handler (Ind2 Rsp) in
+          let ret_addr = read_stk () in
+          m.regs.(rind Rsp) <- Int64.add m.regs.(rind Rsp) 8L;
+          m.regs.(rind Rip) <- Int64.sub ret_addr ins_size
       )
       | _ -> failwith ("exec_ins: unimplemented instruction " ^ X86.string_of_ins instr)
     in
