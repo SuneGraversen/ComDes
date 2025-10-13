@@ -539,6 +539,25 @@ exception Redefined_sym of lbl
   HINT: List.fold_left and List.fold_right are your friends.
  *)
 let assemble (p:prog) : exec =
+  let patch_instruction (lblhash) ((opcode, op_list): ins): ins =
+    let oprand_list_patched = List.map (
+      fun (x: operand) : operand ->
+        match x with
+          | Imm (Lbl l) -> (
+              try Imm (Lit (Hashtbl.find lblhash l))
+              with Not_found -> raise (Undefined_sym l)
+            )
+          | Ind1 (Lbl l) -> (
+              try Ind1 (Lit (Hashtbl.find lblhash l))
+              with Not_found -> raise (Undefined_sym l)
+            )
+          | Ind3 (Lbl l, r) -> (
+              try Ind3 (Lit (Hashtbl.find lblhash l), r)
+              with Not_found -> raise (Undefined_sym l)
+            )
+          | _ -> x
+    ) op_list in
+    (opcode, oprand_list_patched) in
   let len_of_data (x: data) =
     match x with
       | Quad (Lit _) -> 8
@@ -546,9 +565,9 @@ let assemble (p:prog) : exec =
       | Quad (Lbl _) -> invalid_arg "assemble: tried to serialize a label!"
   in
 
-  let offset_sum (x: int list) (init: int64) : int list =
+  let offset_sum (x: int64 list) (init: int64) : int64 list =
     let sum = ref init in
-    List.map (fun x -> sum := Int64.add !sum (Int64.of_int x); Int64.to_int !sum - x) x
+    List.map (fun x -> sum := Int64.add !sum x; Int64.sub !sum x) x
   in
   let text_segments : elem list =
     List.filter (fun x -> match x.asm with
@@ -559,23 +578,23 @@ let assemble (p:prog) : exec =
       Text _ -> false
       | Data _ -> true) p in
 
-  let text_lengths: int list =
+  let text_lengths: int64 list =
     List.map (fun x -> match x.asm with
-      Text in_list -> Int64.to_int ins_size * List.length in_list
+      Text in_list -> Int64.mul ins_size (Int64.of_int (List.length in_list))
       | Data _ -> raise X86lite_segfault) text_segments in
     
-  let data_lengths : int list =
+  let data_lengths : int64 list =
     List.map (fun x -> match x.asm with
       Text _ -> raise X86lite_segfault
-      | Data in_list -> List.fold_left (fun acc x -> acc + len_of_data x) 0 in_list
+      | Data in_list -> List.fold_left (fun acc x -> Int64.add acc (Int64.of_int (len_of_data x))) 0L in_list
     ) data_segments in
   let text_offset = mem_bot in
-  let data_offset = List.fold_left (fun acc x -> Int64.add acc (Int64.of_int x)) text_offset text_lengths in
+  let data_offset = List.fold_left (fun acc x -> Int64.add acc x) text_offset text_lengths in
   let offset_text_blocks = offset_sum text_lengths text_offset in
   let offset_data_blocks = offset_sum data_lengths data_offset in
   let text_offset_pairs = List.combine text_segments offset_text_blocks in
   let data_offset_pairs = List.combine data_segments offset_data_blocks in
-  let offset_to_pairs ((x, offset): (elem * int)): (lbl * int) =
+  let offset_to_pairs ((x, offset): (elem * int64)): (lbl * int64) =
     (x.lbl, offset) in
   let lblhash = Hashtbl.of_seq (
     List.to_seq (
@@ -583,7 +602,7 @@ let assemble (p:prog) : exec =
       List.map offset_to_pairs data_offset_pairs)) in
   (* use this hashtable to resolve labels to offsets*)
 
-  (* possibly use below to list.map over the ins_list to remove all label imm arguments
+  (* possibly use below to list.map over the ins_list to remove all label imm arguments *)
   let resolve_blocks (x: elem) : elem =
       {
         lbl = x.lbl;
@@ -591,10 +610,24 @@ let assemble (p:prog) : exec =
         asm = match x.asm with 
           Data _ -> raise X86lite_segfault
           | Text ins_list -> (
+              Text (List.map (patch_instruction lblhash) ins_list)
             )
-      } in*)
+      } in
+  let text_blocks_resolved = List.map resolve_blocks text_segments in
+  let data_blocks_resolved = data_segments in
 
-  failwith "assemble unimplemented"
+  {
+    entry = (try Hashtbl.find lblhash "main" 
+             with Not_found -> raise (Undefined_sym "main"));
+    text_pos = text_offset;
+    data_pos = data_offset;
+    text_seg = List.flatten (List.map (fun x -> match x.asm with
+      Text ins_list -> List.flatten (List.map sbytes_of_ins ins_list)
+      | Data _ -> raise X86lite_segfault) text_blocks_resolved);
+    data_seg = List.flatten (List.map (fun x -> match x.asm with
+      Text _ -> raise X86lite_segfault
+      | Data data_list -> List.flatten (List.map sbytes_of_data data_list)) data_blocks_resolved)
+  }
 
 (* Convert an object file into an executable machine state. 
     - allocate the mem array
