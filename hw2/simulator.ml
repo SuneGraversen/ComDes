@@ -303,10 +303,10 @@ let most_sig_bit (arg: int64) : int64 =
             raise X86lite_segfault)
       )
       | (Incq, [src]) -> ( (*Incq is just addition with 1*)
-          exec_ins (Addq, [src; Imm (Lit 1L)])
+          exec_ins (Addq, [Imm (Lit 1L); src])
       )
       | (Decq, [src]) -> (
-        exec_ins (Subq, [src; Imm (Lit 1L)])
+        exec_ins (Addq, [Imm(Lit (-1L)); src])
       )
       | (Negq, src) -> (
           let (read_src, write_src) = operand_handler (List.hd src) in
@@ -336,8 +336,8 @@ let most_sig_bit (arg: int64) : int64 =
           let res = Int64.sub dst_val src_val in
           write_dst res;
           let overflow = 
-            (src_val < 0L && dst_val > 0L && res > 0L) ||
-            (src_val > 0L && dst_val < 0L && res < 0L) ||
+            (src_val < 0L && dst_val > 0L && res < 0L) ||
+            (src_val > 0L && dst_val < 0L && res > 0L) ||
             (src_val = Int64.min_int)
           in
           handle_art res overflow;
@@ -383,22 +383,22 @@ let most_sig_bit (arg: int64) : int64 =
         write_dst res
       )
       | (Sarq, [src; dst]) -> (
-        match src with
+        (*match src with
             | Imm _ -> ()
             | Reg Rcx -> ()
             | _ -> (
               if !debug_simulator then
                 print_endline "Attempted Sarq with illegal operands";
               raise X86lite_segfault
-            );
+            );*)
         let (read_src, _) = operand_handler src in
         let (read_dst, write_dst) = operand_handler dst in
         let (src_val, dst_val) = (read_src (), read_dst ()) in 
         let res = (Int64.shift_right dst_val @@ Int64.to_int src_val) in
         if src_val <> 0L then (
-            let old_fo = m.flags.fo in
-            handle_art res old_fo;
-            m.flags.fo <- (if src_val = 1L then false else old_fo)
+            handle_art res m.flags.fo;
+            if src_val = 1L then
+              m.flags.fo <- false
           (* we cant use general function*));
         write_dst res
       )
@@ -425,14 +425,14 @@ let most_sig_bit (arg: int64) : int64 =
         write_dst res
       )
       | (Shrq, [src; dst]) -> (
-        match src with
+        (*match src with
             | Imm _ -> ()
             | Reg Rcx -> ()
             | _ -> (
               if !debug_simulator then
                 print_endline "Attempted Shlq with illegal operands";
               raise X86lite_segfault
-            );
+            );*)
         let (read_src, _) = operand_handler src in
         let (read_dst, write_dst) = operand_handler dst in
         let (src_val, dst_val) = (read_src (), read_dst ()) in 
@@ -447,10 +447,11 @@ let most_sig_bit (arg: int64) : int64 =
       | (Set condition, [dst]) -> (
         let cond_eval = interp_cnd m.flags condition in
         let (read_dst, write_dst) = operand_handler dst in
+        let cleaned_dst = Int64.logand (read_dst ()) (0xFFFFFFFFFFFFFF00L) in
         if cond_eval then
-          write_dst (Int64.logor (read_dst ()) (1L))
+          write_dst (Int64.logor cleaned_dst (1L))
         else
-          write_dst (Int64.logand (read_dst ()) (-2L))
+          write_dst cleaned_dst
       )
       | (Cmpq, [src; dst]) -> (
           let (read_dst, write_dst) = operand_handler dst in
