@@ -642,5 +642,30 @@ let assemble (p:prog) : exec =
   Hint: The Array.make, Array.blit, and Array.of_list library functions 
   may be of use.
 *)
-let load {entry; text_pos; data_pos; text_seg; data_seg} : mach = 
-failwith "load unimplemented"
+let load {entry; text_pos; data_pos; text_seg; data_seg} : mach =
+  (* allocate memory to all 0*)
+  let mem = Array.make mem_size (Byte '\x00') in
+
+  (* copy text segment *)
+  let text_off = Int64.to_int (Int64.sub text_pos mem_bot) in
+  let text_len = List.length text_seg in
+  Array.blit (Array.of_list text_seg) 0 mem text_off text_len;
+
+  (* copy data segment *)
+  let data_off = Int64.to_int (Int64.sub data_pos mem_bot) in
+  let data_len = List.length data_seg in
+  Array.blit (Array.of_list data_seg) 0 mem data_off data_len;
+
+  (* place exit_addr at the top of memory (stack sentinel) *)
+  let exit_off = mem_size - 8 in
+  Array.blit (Array.of_list (sbytes_of_int64 exit_addr)) 0 mem exit_off 8;
+
+  (* init registers *)
+  let regs = Array.make nregs 0L in
+  regs.(rind Rip) <- entry;
+  regs.(rind Rsp) <- Int64.add mem_bot (Int64.of_int exit_off);
+
+  (* init flags *)
+  let flags = { fo = false; fs = false; fz = false } in
+
+  { flags = flags; regs = regs; mem = mem }
