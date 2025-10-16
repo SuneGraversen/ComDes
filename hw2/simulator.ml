@@ -141,6 +141,7 @@ let sbytes_of_data : data -> sbyte list = function
 
 *)
 let debug_simulator = ref false
+let debug_sim_verbose = ref false
 
 (* Interpret a condition code with respect to the given flags. *)
 let interp_cnd {fo; fs; fz} : cnd -> bool = fun x -> 
@@ -173,7 +174,10 @@ let step (m:mach) : unit =
       | Some off -> 
           let bytes_of_mem : sbyte list = Array.to_list @@ Array.sub m.mem off 8 in
           int64_of_sbytes bytes_of_mem
-      | None -> raise X86lite_segfault
+      | None -> raise (
+        if !debug_simulator then
+          print_endline ("segfault on read at address " ^ Int64.to_string addr);
+        X86lite_segfault)
   in
 
   let write_to_mem (addr: quad) (value: int64) : unit =
@@ -183,27 +187,10 @@ let step (m:mach) : unit =
           (* our mem model is sbyte array*)
           Array.blit bytes_of_val 0 m.mem off 8;
           ()
-      | None -> raise X86lite_segfault
-  in
-
-  let op_to_mem (oper: operand) : quad =
-    match oper with
-      | Ind1 (Lit i) -> (
-          match map_addr i with
-            | Some off -> Int64.of_int off
-            | _ -> raise X86lite_segfault
-        )
-      | Ind2 r -> (
-          match map_addr m.regs.(rind r) with
-            | Some off -> Int64.of_int off
-            | _ -> raise X86lite_segfault
-        )
-      | Ind3 (Lit i, r) -> (
-          match map_addr (Int64.add i m.regs.(rind r)) with
-            | Some off -> Int64.of_int off
-            | _ -> raise X86lite_segfault
-      )
-      | _ -> failwith "op_to_mem: unimplemented operand"
+      | None -> raise (
+        if !debug_simulator then
+          print_endline ("segfault on write at address " ^ Int64.to_string addr);
+        X86lite_segfault)
   in
 
   (* returns read and write func to operands*)
@@ -237,9 +224,6 @@ let step (m:mach) : unit =
       | _ -> failwith "operand_handler: illegal operation"
   in
   
-let top_two_bits (arg: int64) : int64 =
-    Int64.logand (Int64.shift_right arg 62) 3L in
-
 let most_sig_bit (arg: int64) : int64 =
     Int64.logand (Int64.shift_right arg 63) 1L in
   (* update flags based on result*)
@@ -263,7 +247,10 @@ let most_sig_bit (arg: int64) : int64 =
               (* our mem model is sbyte array*)
               Array.blit bytes_of_reg 0 m.mem off 8;
               ()
-          | None -> raise X86lite_segfault
+          | None -> (
+            if !debug_simulator then
+              print_endline ("segfault on write at address " ^ Int64.to_string m.regs.(rind Rsp));
+            raise X86lite_segfault)
       )
       | (Popq, [reg]) -> (
         let rsp_offset = map_addr (m.regs.(rind Rsp)) in
@@ -416,12 +403,11 @@ let most_sig_bit (arg: int64) : int64 =
         let (src_val, dst_val) = (read_src (), read_dst ()) in 
         let res = (Int64.shift_left dst_val @@ Int64.to_int src_val) in
         if src_val <> 0L then (
-            let old_fo = m.flags.fo in
-            handle_art res old_fo;
-            m.flags.fo <- (if src_val = 1L then (
-              (if top_two_bits dst_val = top_two_bits res then false else true)
-            ) else old_fo)
-          (* we cant use general function*));
+            m.flags.fs <- (res < 0L);              
+            m.flags.fz <- (res = 0L);  
+            if src_val = 1L then
+              m.flags.fo <- (most_sig_bit dst_val <> most_sig_bit res) (*msb res is exactly 2nd most sig bit of dst_val*)
+            );
         write_dst res
       )
       | (Shrq, [src; dst]) -> (
@@ -454,11 +440,18 @@ let most_sig_bit (arg: int64) : int64 =
           write_dst cleaned_dst
       )
       | (Cmpq, [src; dst]) -> (
-          let (read_dst, write_dst) = operand_handler dst in
-          let dst_val = read_dst () in
-          exec_ins (Subq, [src; dst]);
-          (* restore dst value*)
-          write_dst dst_val 
+          (* we cannot just reuse subq since it reads to dst
+          maybe it should instead compute result and update in step??*)
+          let (read_src, _) = operand_handler src in
+          let (read_dst, _) = operand_handler dst in
+          let (src_val, dst_val) = (read_src (), read_dst ()) in
+          let res = Int64.sub dst_val src_val in
+          let overflow = 
+            (src_val < 0L && dst_val > 0L && res < 0L) ||
+            (src_val > 0L && dst_val < 0L && res > 0L) ||
+            (src_val = Int64.min_int)
+            in
+          handle_art res overflow;
       )
       | (Jmp, [src]) -> (
           let (read_src, _) = operand_handler src in
@@ -493,12 +486,15 @@ let most_sig_bit (arg: int64) : int64 =
     | Some off -> (
         match m.mem.(off) with
           | InsB0 ins -> 
-            if !debug_simulator then
+            if !debug_simulator && !debug_sim_verbose then
               print_endline @@ "Executing: " ^ X86.string_of_ins ins;
             exec_ins ins;
             m.regs.(rind Rip) <- Int64.add m.regs.(rind Rip) ins_size
           | _ -> (* we have an in-range addr, but not offset to an instruction*)
-            raise X86lite_segfault
+            (
+              if !debug_simulator then
+                print_endline ("segfault on read at address " ^ Int64.to_string m.regs.(rind Rip));
+              raise X86lite_segfault)
           )
     | None -> raise X86lite_segfault
 
@@ -582,11 +578,11 @@ let assemble (p:prog) : exec =
   let text_lengths: int64 list =
     List.map (fun x -> match x.asm with
       Text in_list -> Int64.mul ins_size (Int64.of_int (List.length in_list))
-      | Data _ -> raise X86lite_segfault) text_segments in
+      | Data _ -> failwith "assemble: tried to serialize a data segment in text lengths") text_segments in
     
   let data_lengths : int64 list =
     List.map (fun x -> match x.asm with
-      Text _ -> raise X86lite_segfault
+      Text _ -> failwith "assemble: tried to serialize a text segment in data lengths"
       | Data in_list -> List.fold_left (fun acc x -> Int64.add acc (Int64.of_int (len_of_data x))) 0L in_list
     ) data_segments in
   let text_offset = mem_bot in
@@ -597,6 +593,13 @@ let assemble (p:prog) : exec =
   let data_offset_pairs = List.combine data_segments offset_data_blocks in
   let offset_to_pairs ((x, offset): (elem * int64)): (lbl * int64) =
     (x.lbl, offset) in
+  let list_of_labels = List.map (fun x -> x.lbl) p in
+  let rec check_redefined (lst: lbl list) (seen: lbl list) =
+    match lst with
+      | [] -> ()
+      | h::t -> if List.mem h seen then raise (Redefined_sym h)
+                else check_redefined t (h::seen) in
+  check_redefined list_of_labels [];
   let lblhash = Hashtbl.of_seq (
     List.to_seq (
       List.map offset_to_pairs text_offset_pairs @ 
@@ -609,7 +612,7 @@ let assemble (p:prog) : exec =
         lbl = x.lbl;
         global = x.global;
         asm = match x.asm with 
-          Data _ -> raise X86lite_segfault
+          Data _ -> failwith "assemble: tried to resolve a data block with linked labels"
           | Text ins_list -> (
               Text (List.map (patch_instruction lblhash) ins_list)
             )
@@ -624,10 +627,10 @@ let assemble (p:prog) : exec =
     data_pos = data_offset;
     text_seg = List.flatten (List.map (fun x -> match x.asm with
       Text ins_list -> List.flatten (List.map sbytes_of_ins ins_list)
-      | Data _ -> raise X86lite_segfault) text_blocks_resolved);
+      | Data _ -> failwith "Tried to flatten data in the text segment element") text_blocks_resolved);
     data_seg = List.flatten (List.map (fun x -> match x.asm with
-      Text _ -> raise X86lite_segfault
-      | Data data_list -> List.flatten (List.map sbytes_of_data data_list)) data_blocks_resolved)
+      Text _ -> failwith "tried to flatten text in the data segment element"
+      | Data data_list -> List.flatten (List.map   sbytes_of_data data_list)) data_blocks_resolved)
   }
 
 (* Convert an object file into an executable machine state. 
