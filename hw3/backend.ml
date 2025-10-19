@@ -227,6 +227,16 @@ let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
         (Movq, [lhs_reg; dest_loc])
       in
       [mov_lhs; mov_rhs; binop_ins; mov_res]
+    | Ll.Icmp (cnd, _, lhs, rhs) ->
+      let lhs_reg = Reg Rax in
+      let rhs_reg = Reg Rbx in
+      let dest_loc = lookup ctxt.layout uid in
+      let reset_dest = (Movq, [Imm (Lit 0L); dest_loc]) in
+      let mov_lhs = compile_operand ctxt lhs_reg lhs in
+      let mov_rhs = compile_operand ctxt rhs_reg rhs in
+      let cmp_ins = (Cmpq, [rhs_reg; lhs_reg]) in
+      let set_ins = (Set (compile_cnd cnd), [dest_loc]) in
+      [mov_lhs; mov_rhs; reset_dest; cmp_ins; set_ins]
     | _ -> failwith "compile_insn not implemented"
 
 
@@ -376,16 +386,13 @@ let compile_fdecl (tdecls:(tid * ty) list) (name:string) ({ f_ty; f_param; f_cfg
   
   let (entry_block, lbled_blocks) = f_cfg in
     
-  let entry_ins = compile_block name ctxt entry_block in
+  let entry_elem = Asm.gtext name (fixed_entry @ args_init @
+    compile_block name ctxt entry_block) in
   let lbl_ins =
-    List.map (fun (lbl, blk) -> (compile_lbl_block name lbl ctxt blk).asm) lbled_blocks 
+    List.map (fun (lbl, blk) -> compile_lbl_block name lbl ctxt blk) lbled_blocks 
   in
   
-  [{
-    lbl = name;
-    global = true;
-    asm = (Text (fixed_entry @ args_init @ entry_ins))
-  }]
+  entry_elem::lbl_ins
 
 
 
