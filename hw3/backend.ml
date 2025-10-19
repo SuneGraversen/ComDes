@@ -89,8 +89,14 @@ let lookup m x = List.assoc x m
    destination (usually a register).
 *)
 let compile_operand (ctxt:ctxt) (dest:X86.operand) : Ll.operand -> ins =
-  function _ -> failwith "compile_operand unimplemented"
-
+  function
+    Ll.Null ->  (Movq, [Imm (Lit 0L); dest])
+    | Ll.Const c -> (Movq, [Imm (Lit c); dest])
+    | Ll.Gid gid ->
+      (Leaq, [Ind3 (Lbl (Platform.mangle gid), Rip); dest])
+    | Ll.Id uid ->
+      let src = lookup ctxt.layout uid in
+      (Movq, [src; dest])
 
 
 (* compiling call  ---------------------------------------------------------- *)
@@ -198,7 +204,30 @@ failwith "compile_gep not implemented"
    - Bitcast: does nothing interesting at the assembly level
 *)
 let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
-      failwith "compile_insn not implemented"
+  match i with
+    Ll.Binop (op, _, lhs, rhs) ->
+      let lhs_reg = Reg Rax in
+      let rhs_reg = Reg Rbx in
+      let mov_lhs = compile_operand ctxt lhs_reg lhs in
+      let mov_rhs = compile_operand ctxt rhs_reg rhs in
+      let binop_ins =
+        match op with
+          Ll.Add -> (Addq, [rhs_reg; lhs_reg])
+        | Ll.Sub -> (Subq, [rhs_reg; lhs_reg])
+        | Ll.Mul -> (Imulq, [rhs_reg; lhs_reg])
+        | Ll.Shl -> (Shlq, [rhs_reg; lhs_reg])
+        | Ll.Lshr -> (Shrq, [rhs_reg; lhs_reg])
+        | Ll.Ashr -> (Sarq, [rhs_reg; lhs_reg])
+        | Ll.And -> (Andq, [rhs_reg; lhs_reg])
+        | Ll.Or  -> (Orq, [rhs_reg; lhs_reg])
+        | Ll.Xor -> (Xorq, [rhs_reg; lhs_reg])
+      in
+      let mov_res = 
+        let dest_loc = lookup ctxt.layout uid in
+        (Movq, [lhs_reg; dest_loc])
+      in
+      [mov_lhs; mov_rhs; binop_ins; mov_res]
+    | _ -> failwith "compile_insn not implemented"
 
 
 
@@ -229,8 +258,20 @@ let compile_terminator (fn:string) (ctxt:ctxt) (t:Ll.terminator) : ins list =
         (Popq, [Reg Rbp]);
         (Retq, [])
       ]
-    | _ ->
-      failwith "compile_terminator not fully implemented"
+    | Ll.Ret (_, Some op) ->
+      let mov_ret = compile_operand ctxt (Reg Rax) op in
+      mov_ret::[ (Movq, [Reg Rbp; Reg Rsp]);
+        (Popq, [Reg Rbp]);
+        (Retq, [])
+      ]
+    | Ll.Cbr (cond, then_lbl, else_lbl) ->
+      let cond_reg = Reg Rax in
+      let mov_cond = compile_operand ctxt cond_reg cond in
+      [ mov_cond;
+        (Cmpq, [Imm (Lit 1L); cond_reg]);
+        (J Eq, [Imm (Lbl (mk_lbl fn then_lbl))]);
+        (Jmp, [Imm (Lbl (mk_lbl fn else_lbl))])
+      ]
 
 (* compiling blocks --------------------------------------------------------- *)
 
@@ -240,7 +281,9 @@ let compile_terminator (fn:string) (ctxt:ctxt) (t:Ll.terminator) : ins list =
    [blk]  - LLVM IR code for the block
 *)
 let compile_block (fn:string) (ctxt:ctxt) (blk:Ll.block) : ins list =
-  failwith "compile_block not implemented"
+  let insns_code = List.flatten (List.map (compile_insn ctxt) blk.insns) in
+  let term_code = compile_terminator fn ctxt (snd blk.term) in
+  insns_code @ term_code
 
 let compile_lbl_block fn lbl ctxt blk : elem =
   Asm.text (mk_lbl fn lbl) (compile_block fn ctxt blk)
@@ -332,12 +375,16 @@ let compile_fdecl (tdecls:(tid * ty) list) (name:string) ({ f_ty; f_param; f_cfg
 
   
   let (entry_block, lbled_blocks) = f_cfg in
+    
+  let entry_ins = compile_block name ctxt entry_block in
+  let lbl_ins =
+    List.map (fun (lbl, blk) -> (compile_lbl_block name lbl ctxt blk).asm) lbled_blocks 
+  in
   
-  let exit_postlude = compile_terminator name ctxt (snd entry_block.term) in
   [{
     lbl = name;
     global = true;
-    asm = (Text (fixed_entry @ args_init @ exit_postlude))
+    asm = (Text (fixed_entry @ args_init @ entry_ins))
   }]
 
 
