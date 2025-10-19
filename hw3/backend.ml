@@ -206,7 +206,7 @@ failwith "compile_gep not implemented"
 let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
   match i with
     Ll.Binop (op, _, lhs, rhs) ->
-      let lhs_reg = Reg Rax in
+      let lhs_reg = Reg Rcx in
       let rhs_reg = Reg Rbx in
       let mov_lhs = compile_operand ctxt lhs_reg lhs in
       let mov_rhs = compile_operand ctxt rhs_reg rhs in
@@ -215,16 +215,19 @@ let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
           Ll.Add -> (Addq, [rhs_reg; lhs_reg])
         | Ll.Sub -> (Subq, [rhs_reg; lhs_reg])
         | Ll.Mul -> (Imulq, [rhs_reg; lhs_reg])
-        | Ll.Shl -> (Shlq, [rhs_reg; lhs_reg])
-        | Ll.Lshr -> (Shrq, [rhs_reg; lhs_reg])
-        | Ll.Ashr -> (Sarq, [rhs_reg; lhs_reg])
+        | Ll.Shl -> (Shlq, [lhs_reg; rhs_reg;])
+        | Ll.Lshr -> (Shrq, [lhs_reg; rhs_reg])
+        | Ll.Ashr -> (Sarq, [lhs_reg; rhs_reg])
         | Ll.And -> (Andq, [rhs_reg; lhs_reg])
         | Ll.Or  -> (Orq, [rhs_reg; lhs_reg])
-        | Ll.Xor -> (Xorq, [rhs_reg; lhs_reg])
-      in
+        | Ll.Xor -> (Xorq, [rhs_reg; lhs_reg]) in
+      let dest_reg =
+        match op with
+          Ll.Shl | Ll.Lshr | Ll.Ashr -> rhs_reg
+        | _ -> lhs_reg in
       let mov_res = 
         let dest_loc = lookup ctxt.layout uid in
-        (Movq, [lhs_reg; dest_loc])
+        (Movq, [dest_reg; dest_loc])
       in
       [mov_lhs; mov_rhs; binop_ins; mov_res]
     | Ll.Icmp (cnd, _, lhs, rhs) ->
