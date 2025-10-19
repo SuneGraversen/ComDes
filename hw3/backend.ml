@@ -221,8 +221,16 @@ let mk_lbl (fn:string) (l:string) = fn ^ "." ^ l
    [fn] - the name of the function containing this terminator
 *)
 let compile_terminator (fn:string) (ctxt:ctxt) (t:Ll.terminator) : ins list =
-  failwith "compile_terminator not implemented"
-
+  match t with
+    Ll.Br lbl ->
+      [ (Jmp, [Imm (Lbl lbl)]) ]
+    | Ll.Ret (_, None) ->
+      [ (Movq, [Reg Rbp; Reg Rsp]);
+        (Popq, [Reg Rbp]);
+        (Retq, [])
+      ]
+    | _ ->
+      failwith "compile_terminator not fully implemented"
 
 (* compiling blocks --------------------------------------------------------- *)
 
@@ -250,7 +258,15 @@ let compile_lbl_block fn lbl ctxt blk : elem =
    [ NOTE: the first six arguments are numbered 0 .. 5 ]
 *)
 let arg_loc (n : int) : operand =
-failwith "arg_loc not implemented"
+  match n with
+    | x when x < 0 -> failwith "arg_loc: negative argument number"
+    | 0 -> Reg Rdi
+    | 1 -> Reg Rsi
+    | 2 -> Reg Rdx
+    | 3 -> Reg Rcx
+    | 4 -> Reg R08
+    | 5 -> Reg R09
+    | _ -> Ind3 (Lit (Int64.of_int ((n - 6) * 8)), Rbp)
 
 
 (* We suggest that you create a helper function that computes the
@@ -262,8 +278,23 @@ failwith "arg_loc not implemented"
    - see the discussion about locals
 
 *)
+
+let stack_pos_from_i (i:int) : operand =
+  (*i+1 since Rbp+0 contains the previous frames Rbp*)
+  Ind3 (Lit (Int64.of_int ((i+1) * -8)), Rbp)
+
+let uids_from_block (blk:Ll.block) : uid list =
+  let useful_insts = List.filter (fun (_, insn) ->
+    match insn with
+    | Ll.Store _ -> false
+    | _ -> true
+  ) blk.insns in
+  List.map fst useful_insts
+
 let stack_layout (args : uid list) ((block, lbled_blocks):cfg) : layout =
-failwith "stack_layout not implemented"
+  let local_uids = List.flatten (List.map (fun (blk) -> uids_from_block blk)
+    (block::(List.map snd lbled_blocks))) in
+  List.mapi (fun i uid -> (uid, stack_pos_from_i i)) (args @ local_uids)
 
 (* The code for the entry-point of a function must do several things:
 
@@ -282,7 +313,32 @@ failwith "stack_layout not implemented"
      to hold all of the local stack slots.
 *)
 let compile_fdecl (tdecls:(tid * ty) list) (name:string) ({ f_ty; f_param; f_cfg }:fdecl) : prog =
-failwith "compile_fdecl unimplemented"
+  let layout = stack_layout f_param f_cfg in
+  let ctxt = { tdecls = tdecls; layout = layout } in
+  let stack_size = List.length layout * 8 in
+  let fixed_entry : ins list =
+    [ (Pushq, [Reg Rbp]);
+      (Movq, [Reg Rsp; Reg Rbp]);
+      (Subq, [Imm (Lit (Int64.of_int stack_size)); Reg Rsp])
+    ] in
+  let args_init : ins list =
+    List.flatten (
+      List.mapi (fun i uid ->
+        let dest = lookup layout uid in
+        let src = arg_loc i in
+        [(Movq, [src; dest])]
+      ) f_param
+    ) in
+
+  
+  let (entry_block, lbled_blocks) = f_cfg in
+  
+  let exit_postlude = compile_terminator name ctxt (snd entry_block.term) in
+  [{
+    lbl = name;
+    global = true;
+    asm = (Text (fixed_entry @ args_init @ exit_postlude))
+  }]
 
 
 

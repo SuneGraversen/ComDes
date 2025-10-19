@@ -1,0 +1,10 @@
+(executable
+ (name main)
+ (libraries unix str ll util)
+ )
+
+(env
+(dev
+(flags (:standard -warn-error -A -no-strict-formats))))
+
+(include_subdirs unqualified)
