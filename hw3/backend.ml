@@ -237,6 +237,29 @@ let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
       let cmp_ins = (Cmpq, [rhs_reg; lhs_reg]) in
       let set_ins = (Set (compile_cnd cnd), [dest_loc]) in
       [mov_lhs; mov_rhs; reset_dest; cmp_ins; set_ins]
+    | Ll.Alloca _ -> (*since we only do 64-bit, type doesn't matter *)
+      let stack_alloc = (Pushq, [Imm (Lit 0L)]) in
+      let mov_res = 
+        let dest_loc = lookup ctxt.layout uid in
+        (Movq, [Reg Rsp; dest_loc])
+      in
+      [stack_alloc; mov_res]
+    | Ll.Load (_, ptr_op) ->
+      let dest_loc = lookup ctxt.layout uid in (*ptr offset potentially*)
+      let ptr_reg = Rax in
+      let dest_reg = Rbx in
+      let ptr_to_reg = compile_operand ctxt (Reg ptr_reg) ptr_op in
+      let load_ins = (Movq, [Ind2 ptr_reg; Reg dest_reg]) in
+      let store_res = (Movq, [Reg dest_reg; dest_loc]) in
+      [ptr_to_reg; load_ins; store_res]
+    | Ll.Store (_, src_op, ptr_op) ->
+      let src_reg = Reg Rax in
+      let ptr_reg = Rbx in
+      let src_mov = compile_operand ctxt (src_reg) src_op in
+      let ptr_mov = compile_operand ctxt (Reg ptr_reg) ptr_op in
+      (*src_reg holds value of src_op, ptr_reg hold value of type ptr_op/*src_op*)
+      let store_ins = (Movq, [src_reg; Ind2 ptr_reg]) in
+      [src_mov; ptr_mov; store_ins]
     | _ -> failwith "compile_insn not implemented"
 
 
