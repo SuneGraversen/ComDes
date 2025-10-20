@@ -182,6 +182,25 @@ failwith "compile_gep not implemented"
 
 (* compiling instructions  -------------------------------------------------- *)
 
+(* This helper function computes the location of the nth incoming
+   function argument: either in a register or relative to %rbp,
+   according to the calling conventions.  You might find it useful for
+   compile_fdecl.
+
+   [ NOTE: the first six arguments are numbered 0 .. 5 ]
+*)
+let arg_loc (n : int) : operand =
+  match n with
+    | x when x < 0 -> failwith "arg_loc: negative argument number"
+    | 0 -> Reg Rdi
+    | 1 -> Reg Rsi
+    | 2 -> Reg Rdx
+    | 3 -> Reg Rcx
+    | 4 -> Reg R08
+    | 5 -> Reg R09
+    | _ -> Ind3 (Lit (Int64.of_int ((n - 4) * 8)), Rbp)
+
+
 (* The result of compiling a single LLVM instruction might be many x86
    instructions.  We have not determined the structure of this code
    for you. Some of the instructions require only a couple of assembly
@@ -206,8 +225,8 @@ failwith "compile_gep not implemented"
 let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
   match i with
     Ll.Binop (op, _, lhs, rhs) ->
-      let lhs_reg = Reg Rcx in
-      let rhs_reg = Reg Rbx in
+      let lhs_reg = Reg Rax in
+      let rhs_reg = Reg Rcx in
       let mov_lhs = compile_operand ctxt lhs_reg lhs in
       let mov_rhs = compile_operand ctxt rhs_reg rhs in
       let binop_ins =
@@ -215,16 +234,14 @@ let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
           Ll.Add -> (Addq, [rhs_reg; lhs_reg])
         | Ll.Sub -> (Subq, [rhs_reg; lhs_reg])
         | Ll.Mul -> (Imulq, [rhs_reg; lhs_reg])
-        | Ll.Shl -> (Shlq, [lhs_reg; rhs_reg;])
-        | Ll.Lshr -> (Shrq, [lhs_reg; rhs_reg])
-        | Ll.Ashr -> (Sarq, [lhs_reg; rhs_reg])
+        | Ll.Shl -> (Shlq, [rhs_reg; lhs_reg])
+        | Ll.Lshr -> (Shrq, [rhs_reg; lhs_reg])
+        | Ll.Ashr -> (Sarq, [rhs_reg; lhs_reg])
         | Ll.And -> (Andq, [rhs_reg; lhs_reg])
         | Ll.Or  -> (Orq, [rhs_reg; lhs_reg])
         | Ll.Xor -> (Xorq, [rhs_reg; lhs_reg]) in
       let dest_reg =
-        match op with
-          Ll.Shl | Ll.Lshr | Ll.Ashr -> rhs_reg
-        | _ -> lhs_reg in
+        lhs_reg in
       let mov_res = 
         let dest_loc = lookup ctxt.layout uid in
         (Movq, [dest_reg; dest_loc])
@@ -263,6 +280,25 @@ let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
       (*src_reg holds value of src_op, ptr_reg hold value of type ptr_op/*src_op*)
       let store_ins = (Movq, [src_reg; Ind2 ptr_reg]) in
       [src_mov; ptr_mov; store_ins]
+    | Ll.Call (_, fn_op, arg_ops) ->
+      let ret_reg = Reg Rax in
+      let arg_movs = List.mapi (fun i (_, arg) ->
+        let buffer_reg = Reg R10 in
+        let mov_to_buf : ins = compile_operand ctxt buffer_reg arg in
+        let buf_to_arg = if i < 6 then
+          let arg_reg = arg_loc i in
+          (Movq, [buffer_reg; arg_reg])
+        else
+          (Pushq, [buffer_reg]) in
+        [mov_to_buf; buf_to_arg]
+      ) arg_ops in
+      let arg_func = Reg R10 in
+      let fn_mov = compile_operand ctxt arg_func fn_op in
+      let call_ins = (Callq, [arg_func]) in
+      let store_ins = 
+        let dest_loc = lookup ctxt.layout uid in
+        (Movq, [ret_reg; dest_loc]) in
+      (List.flatten (arg_movs) ) @ [fn_mov; call_ins; store_ins]
     | _ -> failwith "compile_insn not implemented"
 
 
@@ -288,7 +324,7 @@ let mk_lbl (fn:string) (l:string) = fn ^ "." ^ l
 let compile_terminator (fn:string) (ctxt:ctxt) (t:Ll.terminator) : ins list =
   match t with
     Ll.Br lbl ->
-      [ (Jmp, [Imm (Lbl lbl)]) ]
+      [ (Jmp, [Imm (Lbl (mk_lbl fn lbl))]) ]
     | Ll.Ret (_, None) ->
       [ (Movq, [Reg Rbp; Reg Rsp]);
         (Popq, [Reg Rbp]);
@@ -328,24 +364,6 @@ let compile_lbl_block fn lbl ctxt blk : elem =
 
 (* compile_fdecl ------------------------------------------------------------ *)
 
-
-(* This helper function computes the location of the nth incoming
-   function argument: either in a register or relative to %rbp,
-   according to the calling conventions.  You might find it useful for
-   compile_fdecl.
-
-   [ NOTE: the first six arguments are numbered 0 .. 5 ]
-*)
-let arg_loc (n : int) : operand =
-  match n with
-    | x when x < 0 -> failwith "arg_loc: negative argument number"
-    | 0 -> Reg Rdi
-    | 1 -> Reg Rsi
-    | 2 -> Reg Rdx
-    | 3 -> Reg Rcx
-    | 4 -> Reg R08
-    | 5 -> Reg R09
-    | _ -> Ind3 (Lit (Int64.of_int ((n - 6) * 8)), Rbp)
 
 
 (* We suggest that you create a helper function that computes the
@@ -405,7 +423,9 @@ let compile_fdecl (tdecls:(tid * ty) list) (name:string) ({ f_ty; f_param; f_cfg
       List.mapi (fun i uid ->
         let dest = lookup layout uid in
         let src = arg_loc i in
-        [(Movq, [src; dest])]
+        let buffer_reg = Reg R10 in (*mov to buffer to ensure no mem->mem ops*)
+        [(Movq, [src; buffer_reg]);
+         (Movq, [buffer_reg; dest])]
       ) f_param
     ) in
 
