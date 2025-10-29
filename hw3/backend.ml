@@ -263,7 +263,7 @@ let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
         let dest_loc = lookup ctxt.layout uid in
         (Movq, [Reg Rsp; dest_loc])
       in
-      [stack_alloc; mov_res]
+      [(Pushq, [Imm (Lit 0L)]); stack_alloc; mov_res] (* push another time just for stack alignment*)
     | Ll.Load (_, ptr_op) ->
       let dest_loc = lookup ctxt.layout uid in (*ptr offset potentially*)
       let ptr_reg = Rax in
@@ -413,10 +413,11 @@ let compile_fdecl (tdecls:(tid * ty) list) (name:string) ({ f_ty; f_param; f_cfg
   let layout = stack_layout f_param f_cfg in
   let ctxt = { tdecls = tdecls; layout = layout } in
   let stack_size = List.length layout * 8 in
+  let stack_offset = stack_size + (stack_size mod 16) in (*secure alignment*)
   let fixed_entry : ins list =
     [ (Pushq, [Reg Rbp]);
       (Movq, [Reg Rsp; Reg Rbp]);
-      (Subq, [Imm (Lit (Int64.of_int stack_size)); Reg Rsp])
+      (Subq, [Imm (Lit (Int64.of_int stack_offset)); Reg Rsp])
     ] in
   let args_init : ins list =
     List.flatten (
