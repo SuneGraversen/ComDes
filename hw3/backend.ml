@@ -145,9 +145,18 @@ let compile_operand (ctxt:ctxt) (dest:X86.operand) : Ll.operand -> ins =
      Your function should simply return 0 in those cases
 *)
 let rec size_ty (tdecls:(tid * ty) list) (t:Ll.ty) : int =
-failwith "size_ty not implemented"
-
-
+  match t with
+  | Ll.Ptr _ -> 8
+  | Ll.I1 -> 8
+  | Ll.I64 -> 8
+  | Ll.Struct fields ->
+    List.fold_left (fun acc f -> acc + (size_ty tdecls f)) 0 fields
+  | Ll.Array (n, et) ->
+    n * (size_ty tdecls et)
+  | Ll.Namedt id ->
+    let def = lookup tdecls id in
+    size_ty tdecls def
+  | Ll.Void | Ll.I8 | Ll.Fun _ -> 0
 
 
 (* Generates code that computes a pointer value.
@@ -175,10 +184,109 @@ failwith "size_ty not implemented"
       in (4), but relative to the type f the sub-element picked out
       by the path so far
 *)
-let compile_gep (ctxt:ctxt) (op : Ll.ty * Ll.operand) (path: Ll.operand list) : ins list =
-failwith "compile_gep not implemented"
+(* helper func for compile_gep*)
+let is_aggregate_ty = function
+  | Ll.Struct _ | Ll.Array _ -> true
+  | _ -> false
 
+let compile_gep (ctxt:ctxt) (uid:uid) (op : Ll.ty * Ll.operand) (path: Ll.operand list) : ins list =
+  let (base_ty, base_op) = op in
 
+  (*first operand must be pointer type *)
+  let element_ty = match base_ty with
+    | Ll.Ptr inner -> inner
+    | _ -> failwith "compile_gep: base must be a pointer type"
+  in
+
+  (* GEP must have least one index *)
+  if path = [] then failwith "compile_gep: empty index list";
+
+  (*regs: %rax = base pointer, %r10 = temp index, %r11 = temp for immed/mul *)
+  let base_reg = Reg Rax in
+  let idx_reg = Reg R10 in
+  let tmp_reg = Reg R11 in
+
+  (* load base pointer*)
+  let init_base = compile_operand ctxt base_reg base_op in
+
+  let rec sum_struct_offsets tdecls fields n =
+    let rec aux i acc =
+      if i >= n then acc
+      else aux (i+1) (acc + (size_ty tdecls (List.nth fields i)))
+    in aux 0 0
+  in
+
+  (* go through indices calc offsets *)
+  let rec walk curr_ty is_first path acc =
+    match path with
+    | [] -> acc
+    | idx :: rest ->
+      if is_first then
+        (*first index scales by pointed-to element size*)
+        let elem_size = size_ty ctxt.tdecls curr_ty in
+        let mov_idx = compile_operand ctxt idx_reg idx in
+        let scale_ins =
+          if elem_size = 0 then []
+          else if elem_size = 1 then 
+            [mov_idx; (Addq, [idx_reg; base_reg])]
+          else
+            [mov_idx;
+             (Movq, [Imm (Lit (Int64.of_int elem_size)); tmp_reg]);
+             (Imulq, [tmp_reg; idx_reg]); 
+             (Addq, [idx_reg; base_reg])]
+        in
+        (* after first index, continue with original element type *)
+        walk curr_ty false rest (acc @ scale_ins)
+      else
+        (*subsequent indices - must be constants unless array*)
+        match curr_ty with
+        | Ll.Array (_, elem_ty) ->
+          let elem_size = size_ty ctxt.tdecls elem_ty in
+          let mov_idx = compile_operand ctxt idx_reg idx in
+          let scale_ins =
+            if elem_size = 0 then []
+            else if elem_size = 1 then
+              [mov_idx; (Addq, [idx_reg; base_reg])]
+            else
+              [mov_idx;
+               (Movq, [Imm (Lit (Int64.of_int elem_size)); tmp_reg]);
+               (Imulq, [tmp_reg; idx_reg]);
+               (Addq, [idx_reg; base_reg])]
+          in
+          walk elem_ty false rest (acc @ scale_ins)
+          
+        | Ll.Struct fields ->
+          (* must be constant for struct indexing *)
+          begin match idx with
+          | Ll.Const n ->
+            let n_int = Int64.to_int n in
+            if n_int < 0 || n_int >= List.length fields then
+              (* out of bounds -> result is undefined *)
+              [(Movq, [Imm (Lit 0L); base_reg])]
+            else
+              let offset = sum_struct_offsets ctxt.tdecls fields n_int in
+              let instr = (Addq, [Imm (Lit (Int64.of_int offset)); base_reg]) in
+              let next_ty = List.nth fields n_int in
+              walk next_ty false rest (acc @ [instr])
+          | _ -> failwith "compile_gep: struct index must be constant"
+          end
+            
+        | _ -> 
+          if is_aggregate_ty curr_ty then
+            (* invalid path into aggregate *)
+            [(Movq, [Imm (Lit 0L); base_reg])]
+          else
+            (*non-aggregate type with remaining indices -> undefined *)
+            [(Movq, [Imm (Lit 0L); base_reg])]
+  in
+
+  let body_instrs = walk element_ty true path [] in
+
+  (* store final pointer *)
+  let dest_loc = lookup ctxt.layout uid in
+  let store_res = (Movq, [base_reg; dest_loc]) in
+  
+  init_base :: (body_instrs @ [store_res])
 
 (* compiling instructions  -------------------------------------------------- *)
 
@@ -299,6 +407,13 @@ let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
         let dest_loc = lookup ctxt.layout uid in
         (Movq, [ret_reg; dest_loc]) in
       (List.flatten (arg_movs) ) @ [fn_mov; call_ins; store_ins]
+    | Ll.Bitcast (_, src, _) ->
+      let dest_loc = lookup ctxt.layout uid in
+      let tmp_reg = Reg Rax in
+      let mov_src = compile_operand ctxt tmp_reg src in
+      let store_res = (Movq, [tmp_reg; dest_loc]) in
+      [mov_src; store_res]
+    | Ll.Gep(ty, op, opList) -> compile_gep ctxt uid (ty, op) opList
     | _ -> failwith "compile_insn not implemented"
 
 
