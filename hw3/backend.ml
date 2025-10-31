@@ -208,6 +208,7 @@ let compile_gep (ctxt:ctxt) (uid:uid) (op : Ll.ty * Ll.operand) (path: Ll.operan
 
   (* load base pointer*)
   let init_base = compile_operand ctxt base_reg base_op in
+  (*base reg contains base offset*)
 
   let rec sum_struct_offsets tdecls fields n =
     let rec aux i acc =
@@ -239,7 +240,13 @@ let compile_gep (ctxt:ctxt) (uid:uid) (op : Ll.ty * Ll.operand) (path: Ll.operan
         walk curr_ty false rest (acc @ scale_ins)
       else
         (*subsequent indices - must be constants unless array*)
-        match curr_ty with
+        let rec resolve_type =
+          function | Ll.Namedt id ->
+            let def = lookup ctxt.tdecls id in
+            resolve_type def
+          | other -> other in
+        let curr_res_ty = resolve_type curr_ty in
+        match curr_res_ty with
         | Ll.Array (_, elem_ty) ->
           let elem_size = size_ty ctxt.tdecls elem_ty in
           let mov_idx = compile_operand ctxt idx_reg idx in
@@ -262,7 +269,8 @@ let compile_gep (ctxt:ctxt) (uid:uid) (op : Ll.ty * Ll.operand) (path: Ll.operan
             let n_int = Int64.to_int n in
             if n_int < 0 || n_int >= List.length fields then
               (* out of bounds -> result is undefined *)
-              [(Movq, [Imm (Lit 0L); base_reg])]
+              (print_endline "compile_gep: struct index out of bounds";
+              [(Movq, [Imm (Lit 0L); base_reg])])
             else
               let offset = sum_struct_offsets ctxt.tdecls fields n_int in
               let instr = (Addq, [Imm (Lit (Int64.of_int offset)); base_reg]) in
@@ -274,10 +282,18 @@ let compile_gep (ctxt:ctxt) (uid:uid) (op : Ll.ty * Ll.operand) (path: Ll.operan
         | _ -> 
           if is_aggregate_ty curr_ty then
             (* invalid path into aggregate *)
-            [(Movq, [Imm (Lit 0L); base_reg])]
+            (print_endline "compile_gep: invalid path into aggregate type";
+            [(Movq, [Imm (Lit 0L); base_reg])])
           else
             (*non-aggregate type with remaining indices -> undefined *)
-            [(Movq, [Imm (Lit 0L); base_reg])]
+            ( print_endline "compile_gep: invalid path into non-aggregate type";
+            (* print current state:*)
+            print_endline ("current type: " ^ (match curr_ty with
+              | Ll.Struct _ -> "Struct"
+              | Ll.Array _ -> "Array"
+              | Ll.Namedt tid -> "namedt: " ^ tid
+              | _ -> "other"));
+              [(Movq, [Imm (Lit 0L); base_reg])])
   in
 
   let body_instrs = walk element_ty true path [] in
@@ -414,7 +430,6 @@ let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
       let store_res = (Movq, [tmp_reg; dest_loc]) in
       [mov_src; store_res]
     | Ll.Gep(ty, op, opList) -> compile_gep ctxt uid (ty, op) opList
-    | _ -> failwith "compile_insn not implemented"
 
 
 
