@@ -422,7 +422,19 @@ let compile_insn (ctxt:ctxt) ((uid:uid), (i:Ll.insn)) : X86.ins list =
       let store_ins = 
         let dest_loc = lookup ctxt.layout uid in
         (Movq, [ret_reg; dest_loc]) in
-      (List.flatten (arg_movs) ) @ [fn_mov; call_ins; store_ins]
+      let args_align = 
+        if (List.length arg_ops) > 6 && ((List.length arg_ops - 6) mod 2) = 1 then
+          [(Subq, [Imm (Lit 8L); Reg Rsp])]
+        else []  
+      in
+      let cleanup = 
+        if List.length arg_ops > 6 then
+          let n_pops = List.length arg_ops - 6 + (List.length args_align) in
+          [(Addq, [Imm (Lit (Int64.of_int (n_pops * 8))); Reg Rsp])]
+        else []  
+      in
+      (*move args in reverse order since register named doesn't matter, and stack should be reversed*)
+      args_align @ (List.flatten (List.rev arg_movs) ) @ [fn_mov; call_ins; store_ins] @ cleanup
     | Ll.Bitcast (_, src, _) ->
       let dest_loc = lookup ctxt.layout uid in
       let tmp_reg = Reg Rax in
