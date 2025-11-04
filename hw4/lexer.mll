@@ -36,6 +36,11 @@
   ("return", RETURN);
   ("var", VAR);
   ("global", GLOBAL);
+  ("new", NEW);
+  ("for", FOR);
+  ("true", TTRUE);
+  ("false", TFALSE);
+  ("bool", BOOL);
 
   (* Symbols *)
   ( ";", SEMI);
@@ -53,6 +58,18 @@
   ( ")", RPAREN);
   ( "[", LBRACKET);
   ( "]", RBRACKET);
+  ( "<<", LSHIFT);
+  ( ">>", RSHIFT);
+  ( ">>>", RSHIFTARTH);
+  ( "<", LESS);
+  ( "<=", LESSEQ);
+  ( ">", GREATER);
+  ( ">=", GREATEREQ);
+  ( "!=", NOTEQ);
+  ( "&", LOGICAND);
+  ( "|", LOGICOR);
+  ( "[&]", BITAND);
+  ( "[|]", BITOR);
   ]
 
 let (symbol_table : (string, Parser.token) Hashtbl.t) = Hashtbl.create 1024
@@ -127,7 +144,9 @@ rule token = parse
   | newline { newline lexbuf; token lexbuf }
 
   | ';' | ',' | '{' | '}' | '+' | '-' | '*' | '=' | "==" 
-  | "!=" | '!' | '~' | '(' | ')' | '[' | ']' 
+  | "!=" | '!' | '~' | '(' | ')' | '[' | ']' | "<<" | ">>"
+  | ">>>" | '<' | "<=" | '>' | ">=" | "!=" | '&' | '|'
+  | "[&]" | "[|]"
     { create_token lexbuf }
 
   | _ as c { unexpected_char lexbuf c }
