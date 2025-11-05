@@ -58,8 +58,9 @@ let loc (startpos:Lexing.position) (endpos:Lexing.position) (elt:'a) : 'a node =
 
 %left BITOR
 %left BITAND
-%left LOGICAND LOGICOR
-%left EQ NOTEQ
+%left LOGICOR
+%left LOGICAND
+%left EQEQ NOTEQ
 %left LESS LESSEQ GREATER GREATEREQ
 %left LSHIFT RSHIFT RSHIFTARTH
 %left PLUS DASH
@@ -142,29 +143,34 @@ ty:
   | BANG  { Lognot }
   | TILDE { Bitnot }
 
+%inline pre_dynamic:
+  | NEW t=ty LBRACKET { t }
+
 gexp:
   | t=rtyp NULL  { loc $startpos $endpos @@ CNull t }
   | i=INT      { loc $startpos $endpos @@ CInt i }
   | s=STRING   { loc $startpos $endpos @@ CStr s }
   | b=boolty  { loc $startpos $endpos @@ CBool b }
-  | NEW r=ty LBRACKET RBRACKET LBRACE exps=separated_list(COMMA, gexp) RBRACE
-    { loc $startpos $endpos @@ CArr (r, exps) }
+  | t=pre_dynamic RBRACKET LBRACE exps=separated_list(COMMA, gexp) RBRACE
+    { loc $startpos $endpos @@ CArr (t, exps) }
 
 lhs:  
   | id=IDENT            { loc $startpos $endpos @@ Id id }
   | e=exp LBRACKET i=exp RBRACKET
                         { loc $startpos $endpos @@ Index (e, i) }
 
+
 exp:
-  | id=IDENT               { loc $startpos $endpos @@ Id id }
   | i=INT               { loc $startpos $endpos @@ CInt i }
   | s=STRING            { loc $startpos $endpos @@ CStr s }
   | t=rtyp NULL           { loc $startpos $endpos @@ CNull t }
   | t=boolty {           loc $startpos $endpos @@ CBool t }
-  | NEW TINT LBRACKET e=exp RBRACKET
-    { loc $startpos $endpos @@ NewArr (TInt, e) }
-  | NEW BOOL LBRACKET e=exp RBRACKET
-    { loc $startpos $endpos @@ NewArr (TBool, e) }
+  | t=pre_dynamic e=exp RBRACKET
+    { loc $startpos $endpos @@ NewArr (t, e) }
+  | t=pre_dynamic RBRACKET LBRACE exps=separated_list(COMMA, exp) RBRACE
+    { 
+      loc $startpos $endpos @@ CArr (t, exps)
+    }
   | e1=exp b=bop e2=exp { loc $startpos $endpos @@ Bop (b, e1, e2) }
   | u=uop e=exp         { loc $startpos $endpos @@ Uop (u, e) }
   | id=IDENT            { loc $startpos $endpos @@ Id id }
@@ -180,6 +186,15 @@ vdecl:
 vdecls:
   | l=separated_list(COMMA, vdecl) { l }
 
+%inline optional_exp:
+  | SEMI e=exp {Some e}
+  | SEMI {None}
+
+%inline optional_stmt:
+  | SEMI s=stmt {Some s}
+  | SEMI {None}
+
+
 stmt: 
   | d=vdecl SEMI        { loc $startpos $endpos @@ Decl(d) }
   | p=lhs EQ e=exp SEMI { loc $startpos $endpos @@ Assn(p,e) }
@@ -190,8 +205,8 @@ stmt:
   | RETURN e=exp SEMI   { loc $startpos $endpos @@ Ret(Some e) }
   | WHILE LPAREN e=exp RPAREN b=block  
                         { loc $startpos $endpos @@ While(e, b) } 
-  | FOR LPAREN d=vdecls SEMI e=exp SEMI s=stmt RPAREN b=block
-                        { loc $startpos $endpos @@ For(d, Some e, Some s, b) }
+  | FOR LPAREN d=vdecls e=optional_exp s=optional_stmt RPAREN b=block
+                        { loc $startpos $endpos @@ For(d, e, s, b) }
 
 block:
   | LBRACE stmts=list(stmt) RBRACE { stmts }
