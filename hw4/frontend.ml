@@ -366,8 +366,23 @@ let cmp_function_ctxt (c:Ctxt.t) (p:Ast.prog) : Ctxt.t =
    in well-formed programs. (The constructors starting with C). 
 *)
 let cmp_global_ctxt (c:Ctxt.t) (p:Ast.prog) : Ctxt.t =
-  failwith "cmp_global_ctxt not implemented"
-
+  let new_context = List.fold_left (fun (acc: Ctxt.t) c -> 
+    match c with 
+      | Ast.Gvdecl {elt={name; init}; loc=_} -> 
+          let ty = match init.elt with
+            | CNull rty -> cmp_rty rty
+            | CBool _ -> cmp_ty TBool
+            | CInt _ -> cmp_ty TInt
+            | CStr _ -> cmp_ty (TRef RString)
+            | CArr (ty, _) -> cmp_ty (TRef (RArray ty))
+            | _ -> failwith "Invalid global initializer"
+          in
+          Ctxt.add acc name (ty, Gid name)
+      | Gfdecl {elt={frtyp=ret_ty; fname=fdecl_name; args=fdecl_args; body=_}; loc=_} -> 
+          Ctxt.add acc fdecl_name 
+            (Ptr (Fun (List.map (fun (ty, _) -> cmp_ty ty) fdecl_args, cmp_ret_ty ret_ty)), Gid fdecl_name)
+    ) c p in
+  c@new_context
 (* Compile a function declaration in global context c. Return the LLVMlite cfg
    and a list of global declarations containing the string literals appearing
    in the function.
@@ -395,8 +410,15 @@ let cmp_fdecl (c:Ctxt.t) (f:Ast.fdecl node) : Ll.fdecl * (Ll.gid * Ll.gdecl) lis
      be an array of pointers to arrays emitted as additional global declarations.
 *)
 
-let rec cmp_gexp c (e:Ast.exp node) : Ll.gdecl * (Ll.gid * Ll.gdecl) list =
-  failwith "cmp_gexp not implemented"
+let rec cmp_gexp (c: Ctxt.t) (e:Ast.exp node) : Ll.gdecl * (Ll.gid * Ll.gdecl) list =
+  match e.elt with 
+    | CNull rty -> (cmp_rty rty, GNull), []
+    | CBool b -> (I1, GInt (if b then 1L else 0L)), []
+    | CInt i -> (I64, GInt i), []
+    | CStr s -> (Array (String.length s, I8), GString s), []
+    | CArr (ty, elts) -> 
+        failwith "not implemented"
+    | _ -> failwith "Invalid global initializer in expression"
 
 (* Oat internals function context ------------------------------------------- *)
 let internals = [
