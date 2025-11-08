@@ -335,7 +335,16 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
  *)
 
 let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
-  failwith "cmp_stmt not implemented"
+  match stmt.elt with
+    | Ret Some(exp_node) ->
+      let compiled_exp = cmp_exp c exp_node in
+      let (ty, op, code_stream) = compiled_exp in
+      let ret_elt = T (Ret (ty, Some op)) in
+      (c, code_stream >:: ret_elt)
+    | Ret None -> 
+      let ret_elt = T (Ret (Void, None)) in
+      (c, [ret_elt])
+    | _ -> failwith "cmp_stmt not implemented"
 
 (* Compile a series of statements *)
 and cmp_block (c:Ctxt.t) (rt:Ll.ty) (stmts:Ast.block) : Ctxt.t * stream =
@@ -396,7 +405,15 @@ let cmp_global_ctxt (c:Ctxt.t) (p:Ast.prog) : Ctxt.t =
  *)
 
 let cmp_fdecl (c:Ctxt.t) (f:Ast.fdecl node) : Ll.fdecl * (Ll.gid * Ll.gdecl) list =
-  failwith "cmp_fdecl not implemented"
+  (* only creating correct signature*)
+  let ll_ret_t = cmp_ret_ty f.elt.frtyp in
+  let ll_args = List.map (fun (ty, id) -> (cmp_ty ty, id)) f.elt.args in
+  let generated_stream =
+    List.fold_left (fun (acc: (Ctxt.t * stream)) (stmt_node: stmt node) ->
+      let new_c, stmt_stream = cmp_stmt c ll_ret_t stmt_node in
+      (new_c, (snd acc) >@ stmt_stream)
+    ) (c, []) f.elt.body in
+  let final_c, body_stream = generated_stream in
 
 (* Compile a global initializer, returning the resulting LLVMlite global
    declaration, and a list of additional global declarations.
