@@ -349,7 +349,10 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
       let ll_ty, ll_op = Ctxt.lookup id c in
       let load_uid = gensym "load_id" in
       let load_insn = Load (ll_ty, ll_op) in
-      (ll_ty, Ll.Id load_uid, [ I (load_uid, load_insn) ])
+      let new_ll_ty = match ll_ty with
+        | Ptr t -> t
+        | _ -> failwith "Id does not refer to a pointer type" in
+      (new_ll_ty, Ll.Id load_uid, [ I (load_uid, load_insn) ])
   | Index (arr_node, index_node) ->
       let arr_ty, arr_op, arr_code = cmp_exp c arr_node in
       let _, index_op, index_code = cmp_exp c index_node in
@@ -408,7 +411,7 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
         | And  -> Binop (And, lty, lop, rop)
         | Or   -> Binop (Or, lty, lop, rop)
       in
-      (res_ty, Ll.Id uid, lcode @ rcode @ [ I (uid, insn) ])
+      (res_ty, Ll.Id uid, lcode >@ rcode >@ [ I (uid, insn) ])
   | Uop (uop, operand_node) ->
       let oty, oop, ocode = cmp_exp c operand_node in
       let res_ty = match typ_of_unop uop with (t1,t2) -> cmp_ty t2 in
@@ -419,7 +422,7 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
         | Bitnot -> Binop (Xor, oty, oop, Const (-1L))
         | Lognot -> Binop (Xor, oty, oop, Const 1L)
       in
-      (res_ty, Ll.Id uid, ocode @ [ I (uid, insn) ])
+      (res_ty, Ll.Id uid, ocode >@ [ I (uid, insn) ])
   | _ -> failwith "Invalid expression for cmp_exp"
 
 (* Compile a statement in context c with return typ rt. Return a new context, 
@@ -459,7 +462,7 @@ let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
   | Ret Some(exp_node) ->
       let (ty, op, code_stream) = cmp_exp c exp_node in
       let ret_elt = T (Ret (ty, Some op)) in
-      (c, code_stream >:: ret_elt)
+      (c, code_stream >@ [ret_elt])
   | Ret None ->
       let ret_elt = T (Ret (Void, None)) in
       (c, [ret_elt])
@@ -469,9 +472,9 @@ let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
       let alloca_uid = gensym ("alloca_" ^ name) in
       let store_uid = gensym ("store_" ^ name) in
       let alloc_e = E (alloca_uid, Alloca ll_ty) in
-      (* let store_i = (store_uid, Store (ll_ty, init_op, Id alloca_uid)) in *)
-      let new_ctx = Ctxt.add c name (ll_ty, Id alloca_uid) in
-      (new_ctx, init_code @ [ I (store_uid, Store (ll_ty, init_op, Id alloca_uid)) ] |> fun s -> alloc_e :: s)
+      (*let store_i = (store_uid, Store (ll_ty, init_op, Id alloca_uid)) in*)
+      let new_ctx = Ctxt.add c name (Ptr (ll_ty), Id alloca_uid) in
+      (new_ctx, init_code >@ [ I (store_uid, Store (ll_ty, init_op, Id alloca_uid)) ] |> fun s -> alloc_e :: s)
   | Assn (lhs_node, rhs_node) ->
       begin match lhs_node.elt with
       | Id id ->
@@ -479,7 +482,7 @@ let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
           let (lhs_ty, lhs_ptr) = Ctxt.lookup id c in
           let store_uid = gensym "store_assign" in
           let store_insn = Store (lhs_ty, rhs_op, lhs_ptr) in
-          (c, rhs_code @ [ I (store_uid, store_insn) ])
+          (c, rhs_code >@ [ I (store_uid, store_insn) ])
       | Index (arr_node, index_node) ->
           let (arr_ty, arr_op, arr_code) = cmp_exp c arr_node in
           let (_, index_op, index_code) = cmp_exp c index_node in
@@ -493,7 +496,7 @@ let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
           let (rhs_ty, rhs_op, rhs_code) = cmp_exp c rhs_node in
           let store_uid = gensym "store_index" in
           let store_insn = Store (elem_ty, rhs_op, Id gep_uid) in
-          (c, arr_code @ index_code @ rhs_code @ [ I (gep_uid, gep_insn); I (store_uid, store_insn) ])
+          (c, arr_code >@ index_code >@ rhs_code >@ [ I (gep_uid, gep_insn); I (store_uid, store_insn) ])
       | _ -> failwith "Left-hand-side of assignment must be identifier or index"
       end
   | SCall (fn_node, arg_nodes) ->
@@ -509,20 +512,20 @@ let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
       let ( _ctx_then, then_stream ) = cmp_block c rt then_stmts in
       let then_stream =
         if (ends_with_terminator then_stream) then then_stream
-        else then_stream @ [ T (Br end_lbl) ]
+        else then_stream >@ [ T (Br end_lbl) ]
       in
 
       let ( _ctx_else, else_stream ) = cmp_block c rt else_stmts in
       let else_stream =
         if (ends_with_terminator else_stream) then else_stream
-        else else_stream @ [ T (Br end_lbl) ]
+        else else_stream >@ [ T (Br end_lbl) ]
       in
 
       let stream =
-        cond_code @
-        [ T (Cbr (cond_op, then_lbl, else_lbl))
-        ; L then_lbl ] @ then_stream @
-        [ L else_lbl ] @ else_stream @
+        cond_code >@
+        [ T (Cbr (cond_op, then_lbl, else_lbl))] >@
+        [ L then_lbl ] >@ then_stream >@
+        [ L else_lbl ] >@ else_stream >@
         [ L end_lbl ]
       in
       (c, stream)
@@ -535,14 +538,15 @@ let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
       let ( _ctx_body, body_stream ) = cmp_block c rt body_stmts in
       let body_stream =
         if (ends_with_terminator body_stream) then body_stream
-        else body_stream @ [ T (Br cond_lbl) ]
+        else body_stream >@ [ T (Br cond_lbl) ]
       in
 
       let stream =
-        [ T (Br cond_lbl)
-        ; L cond_lbl ] @ cond_code @
-        [ T (Cbr (cond_op, body_lbl, end_lbl))
-        ; L body_lbl ] @ body_stream @
+        [ T (Br cond_lbl) ] >@
+        [L cond_lbl ] >@
+        cond_code >@
+        [T (Cbr (cond_op, body_lbl, end_lbl))]
+        >@ [ L body_lbl ] >@ body_stream >@
         [ L end_lbl ]
       in
       (c, stream)
@@ -552,7 +556,7 @@ let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
         List.fold_left (fun (ctx_acc, s_acc) vdecl ->
           let stmt_node = no_loc (Decl vdecl) in
           let (ctx', s') = cmp_stmt ctx_acc rt stmt_node in
-          (ctx', s_acc @ s')
+          (ctx', s_acc >@ s')
         ) (c, []) init_decls
       in
       (* build while condition: if missing -> true *)
@@ -563,13 +567,13 @@ let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
       (* build body with optional post appended *)
       let body_with_post =
         match post_opt with
-        | Some post_stmt -> body_stmts @ [post_stmt]
+        | Some post_stmt -> body_stmts >@ [post_stmt]
         | None -> body_stmts
       in
       (* compile the while constructed from the components *)
       let while_stmt = no_loc (While (cond_node, body_with_post)) in
       let (ctx_after_while, while_stream) = cmp_stmt ctx_after_inits rt while_stmt in
-      (c, init_stream @ while_stream)
+      (c, init_stream >@ while_stream)
   | _ -> failwith "Invalid statement for cmp_stmt"
 
 (* Compile a series of statements *)
@@ -637,7 +641,7 @@ let cmp_fdecl (c:Ctxt.t) (f:Ast.fdecl node) : Ll.fdecl * (Ll.gid * Ll.gdecl) lis
   (* (ty, id) list *)
   let param_pairs = f.elt.args in
 
-  let ll_param_tys = List.map (fun (ty, _) -> cmp_ty ty) param_pairs in
+  let ll_param_tys = List.map (fun (ty, _) ->  cmp_ty ty) param_pairs in
   (* create fresh uids for incoming parameter values (are the function parameters as seen by LLVM) *)
   let param_uids = List.map (fun (_, id) -> gensym id) param_pairs in
 
@@ -654,13 +658,12 @@ let cmp_fdecl (c:Ctxt.t) (f:Ast.fdecl node) : Ll.fdecl * (Ll.gid * Ll.gdecl) lis
          let alloca_uid = gensym ("alloca_" ^ id) in
          let store_uid = gensym ("store_" ^ id) in
          let alloc_e = E (alloca_uid, Alloca ll_ty) in
-         let store_e = E (store_uid, Store (ll_ty, Id param_uid, Id alloca_uid)) in
+         let store_e = I (store_uid, Store (ll_ty, Id param_uid, Id alloca_uid)) in
          let new_ctx = Ctxt.add ctx id (ll_ty, Id alloca_uid) in
-         (es @ [alloc_e; store_e], new_ctx)
+         (es >@ [alloc_e; store_e], new_ctx)
       ) ([], ctx0) param_pairs param_uids
   in
 
-  (* compile the body using the extended context *)
   let _final_ctx, body_stream = cmp_block ctx_with_params ll_ret_t f.elt.body in
 
   (* ensure entry block has a terminator: append a default return if needed *)
@@ -677,12 +680,8 @@ let cmp_fdecl (c:Ctxt.t) (f:Ast.fdecl node) : Ll.fdecl * (Ll.gid * Ll.gdecl) lis
     | Ptr _ -> T (Ret (ll_ret_t, Some Null))
     | _ -> T (Ret (ll_ret_t, Some Null))
   in
-  let body_stream =
-    if has_terminator then body_stream else body_stream @ [default_ret]
-  in
 
-  (* full instruction stream: entry hoisted entry_es followed by body_stream *)
-  let full_stream = entry_es @ body_stream in
+  let full_stream = entry_es >@ body_stream in
 
   (* build cfg and collect any hoisted globals (e.g., string literals) *)
   let cfg, gs = cfg_of_stream full_stream in
