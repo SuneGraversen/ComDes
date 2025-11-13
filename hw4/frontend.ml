@@ -665,7 +665,7 @@ let cmp_fdecl (c:Ctxt.t) (f:Ast.fdecl node) : Ll.fdecl * (Ll.gid * Ll.gdecl) lis
          let store_uid = gensym ("store_" ^ id) in
          let alloc_e = E (alloca_uid, Alloca ll_ty) in
          let store_e = I (store_uid, Store (ll_ty, Id param_uid, Id alloca_uid)) in
-         let new_ctx = Ctxt.add ctx id (ll_ty, Id alloca_uid) in
+         let new_ctx = Ctxt.add ctx id (Ptr (ll_ty), Id alloca_uid) in
          (es >@ [alloc_e; store_e], new_ctx)
       ) ([], ctx0) param_pairs param_uids
   in
