@@ -378,7 +378,11 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
         match fn_node.elt with
         | Id id -> id
         | _ -> failwith "Function call on non-identifier" in
-      let (ret_ty, f_call_op) = Ctxt.lookup_function func_id c in
+      let (func_ty, f_call_op) = Ctxt.lookup_function func_id c in
+      let ret_ty = match func_ty with
+        | Ptr (Fun (_, ret)) -> ret
+        | _ -> failwith "Call of non-function"
+      in
       (* compile arguments *)
       let arg_results = List.map (cmp_exp c) arg_nodes in
       let arg_codes = List.flatten (List.map (fun (_,_,s) -> s) arg_results) in
@@ -387,9 +391,9 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
       let call_uid = gensym "call_result" in
       let call_insn = Ll.Call (ret_ty, f_call_op, List.map (fun (t,op) -> (t, op)) arg_ops) in
       if ret_ty = Void then
-        (ret_ty, Null, fn_code @ arg_codes >@ [ I (call_uid, call_insn) ])
+        (ret_ty, Null, (*fn_code @ *)arg_codes >@ [ I (call_uid, call_insn) ])
       else
-        (ret_ty, Ll.Id call_uid, fn_code >@ arg_codes >@ [ I (call_uid, call_insn) ])
+        (ret_ty, Ll.Id call_uid, (*fn_code @ *)arg_codes >@ [ I (call_uid, call_insn) ])
   | Bop (bop, left_node, right_node) ->
       let lty, lop, lcode = cmp_exp c left_node in
       let rty, rop, rcode = cmp_exp c right_node in
@@ -487,7 +491,7 @@ let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
           let (rhs_ty, rhs_op, rhs_code) = cmp_exp c rhs_node in
           let (lhs_ty, lhs_ptr) = Ctxt.lookup id c in
           let store_uid = gensym "store_assign" in
-          let store_insn = Store (lhs_ty, rhs_op, lhs_ptr) in
+          let store_insn = Store (rhs_ty, rhs_op, lhs_ptr) in
           (c, rhs_code >@ [ I (store_uid, store_insn) ])
       | Index (arr_node, index_node) ->
           let (arr_ty, arr_op, arr_code) = cmp_exp c arr_node in
@@ -713,7 +717,7 @@ let rec cmp_gexp (c: Ctxt.t) (e:Ast.exp node) : Ll.gdecl * (Ll.gid * Ll.gdecl) l
     | CNull rty -> (cmp_ty (TRef rty), GNull), []
     | CBool b -> (I1, GInt (if b then 1L else 0L)), []
     | CInt i -> (I64, GInt i), []
-    | CStr s -> (Array (String.length s, I8), GString s), []
+    | CStr s -> (Array (String.length s + 1, I8), GString s), []
     | CArr (ty, elts) -> failwith "not implemented (TODO task 9)"
     | _ -> failwith "Invalid global initializer in expression"
 
