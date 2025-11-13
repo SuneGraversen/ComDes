@@ -366,24 +366,30 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
       let gep_insn = Gep (Struct [I64; Array (0, elem_ty)], arr_op, [Const 0L; Const 1L; index_op]) in
       let load_uid = gensym "load_index" in
       let load_insn = Load (elem_ty, Id gep_uid) in
-      (elem_ty, Ll.Id load_uid, arr_code @ index_code @ [ I (gep_uid, gep_insn); I (load_uid, load_insn) ])
+      (elem_ty, Ll.Id load_uid, arr_code >@ index_code >@ [ I (gep_uid, gep_insn); I (load_uid, load_insn) ])
   | Call (fn_node, arg_nodes) ->
       let fn_ty, fn_op, fn_code = cmp_exp c fn_node in
-      let (param_tys, ret_ty) =
+      (*let (param_tys, ret_ty) =
         match fn_ty with
-        | Ptr (Fun (args, ret)) -> (args, ret)
+        | (Fun (args, ret)) -> (args, ret)
         | _ -> failwith "Call of non-function"
-      in
+      in*)
+      let func_id = 
+        match fn_node.elt with
+        | Id id -> id
+        | _ -> failwith "Function call on non-identifier" in
+      let (ret_ty, f_call_op) = Ctxt.lookup_function func_id c in
+      (* compile arguments *)
       let arg_results = List.map (cmp_exp c) arg_nodes in
       let arg_codes = List.flatten (List.map (fun (_,_,s) -> s) arg_results) in
       let arg_ops = List.map (fun (aty, aop, _) -> (aty, aop)) arg_results in
       (* ensure lengths match *)
       let call_uid = gensym "call_result" in
-      let call_insn = Ll.Call (ret_ty, fn_op, List.map (fun (t,op) -> (t, op)) arg_ops) in
+      let call_insn = Ll.Call (ret_ty, f_call_op, List.map (fun (t,op) -> (t, op)) arg_ops) in
       if ret_ty = Void then
-        (ret_ty, Null, fn_code @ arg_codes @ [ I (call_uid, call_insn) ])
+        (ret_ty, Null, fn_code @ arg_codes >@ [ I (call_uid, call_insn) ])
       else
-        (ret_ty, Ll.Id call_uid, fn_code @ arg_codes @ [ I (call_uid, call_insn) ])
+        (ret_ty, Ll.Id call_uid, fn_code >@ arg_codes >@ [ I (call_uid, call_insn) ])
   | Bop (bop, left_node, right_node) ->
       let lty, lop, lcode = cmp_exp c left_node in
       let rty, rop, rcode = cmp_exp c right_node in
@@ -609,11 +615,11 @@ let cmp_global_ctxt (c:Ctxt.t) (p:Ast.prog) : Ctxt.t =
     match c with 
       | Ast.Gvdecl {elt={name; init}; loc=_} -> 
           let ty = match init.elt with
-            | CNull rty -> cmp_ty (TRef rty)
-            | CBool _ -> cmp_ty TBool
-            | CInt _ -> cmp_ty TInt
-            | CStr _ -> cmp_ty (TRef RString)
-            | CArr (ty, _) -> cmp_ty (TRef (RArray ty))
+            | CNull rty -> Ptr (cmp_ty (TRef rty))
+            | CBool _ -> Ptr (cmp_ty TBool)
+            | CInt _ -> Ptr (cmp_ty TInt)
+            | CStr _ -> Ptr (cmp_ty (TRef RString))
+            | CArr (ty, _) -> Ptr (cmp_ty (TRef (RArray ty)))
             | _ -> failwith "Invalid global initializer"
           in
           Ctxt.add acc name (ty, Gid name)
