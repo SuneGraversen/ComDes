@@ -305,7 +305,122 @@ let oat_alloc_array (t:Ast.ty) (size:Ll.operand) : Ll.ty * operand * stream =
 *)
 
 let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
-  failwith "cmp_exp not implemented"
+  match exp.elt with
+  | CNull rty ->
+      let ll_ty = cmp_ty (TRef rty) in
+      (ll_ty, Ll.Null, [])
+  | CBool b ->
+      let ll_ty = cmp_ty TBool in
+      (ll_ty, Ll.Const (if b then 1L else 0L), [])
+  | CInt i ->
+      let ll_ty = cmp_ty TInt in
+      (ll_ty, Ll.Const i, [])
+  | CStr s ->
+      let str_gid = gensym "str" in
+      let str_ty = Array (String.length s + 1, I8) in
+      let gdecl : Ll.gdecl = (str_ty, GString s) in
+      let gep_uid = gensym "str_ptr" in
+      let gep_insn = Gep (str_ty, Gid str_gid, [Const 0L; Const 0L]) in
+      (Ll.Ptr I8, Ll.Id gep_uid, [ G (str_gid, gdecl); I (gep_uid, gep_insn) ])
+  | CArr (ty, elts) ->
+      (* build a static-sized array at runtime *)
+      let len = Int64.of_int (List.length elts) in
+      let size_op = Const len in
+      let arr_ty, arr_op, alloc_code = oat_alloc_array ty size_op in
+      let elem_ty = cmp_ty ty in
+      (* for each: compute value, gep to element and store *)
+      let codes =
+        List.fold_left (fun acc elt_node ->
+          let ety, eop, ecode = cmp_exp c elt_node in
+          (* element type should match ety and elem_ty *)
+          let gep_uid = gensym "arr_elt_ptr" in
+          let gep_insn = Gep (Struct [I64; Array (0, elem_ty)], arr_op, [Const 0L; Const 1L; eop]) in
+          let store_uid = gensym "store_arr_elt" in
+          let store_insn = Store (elem_ty, eop, Id gep_uid) in
+          acc @ ecode @ [ I (gep_uid, gep_insn); I (store_uid, store_insn) ]
+        ) [] elts
+      in
+      (arr_ty, arr_op, alloc_code @ codes)
+  | NewArr (ty, size_node) ->
+      let _, size_op, size_code = cmp_exp c size_node in
+      let arr_ty, arr_op, alloc_code = oat_alloc_array ty size_op in
+      (arr_ty, arr_op, size_code @ alloc_code)
+  | Id id ->
+      let ll_ty, ll_op = Ctxt.lookup id c in
+      let load_uid = gensym "load_id" in
+      let load_insn = Load (ll_ty, ll_op) in
+      (ll_ty, Ll.Id load_uid, [ I (load_uid, load_insn) ])
+  | Index (arr_node, index_node) ->
+      let arr_ty, arr_op, arr_code = cmp_exp c arr_node in
+      let _, index_op, index_code = cmp_exp c index_node in
+      (* figure element type *)
+      let elem_ty =
+        match arr_ty with
+        | Ptr (Struct [I64; Array (0, t)]) -> t
+        | _ -> failwith "Index on non-array type"
+      in
+      let gep_uid = gensym "index_ptr" in
+      let gep_insn = Gep (Struct [I64; Array (0, elem_ty)], arr_op, [Const 0L; Const 1L; index_op]) in
+      let load_uid = gensym "load_index" in
+      let load_insn = Load (elem_ty, Id gep_uid) in
+      (elem_ty, Ll.Id load_uid, arr_code @ index_code @ [ I (gep_uid, gep_insn); I (load_uid, load_insn) ])
+  | Call (fn_node, arg_nodes) ->
+      let fn_ty, fn_op, fn_code = cmp_exp c fn_node in
+      let (param_tys, ret_ty) =
+        match fn_ty with
+        | Ptr (Fun (args, ret)) -> (args, ret)
+        | _ -> failwith "Call of non-function"
+      in
+      let arg_results = List.map (cmp_exp c) arg_nodes in
+      let arg_codes = List.flatten (List.map (fun (_,_,s) -> s) arg_results) in
+      let arg_ops = List.map (fun (aty, aop, _) -> (aty, aop)) arg_results in
+      (* ensure lengths match *)
+      let call_uid = gensym "call_result" in
+      let call_insn = Ll.Call (ret_ty, fn_op, List.map (fun (t,op) -> (t, op)) arg_ops) in
+      if ret_ty = Void then
+        (ret_ty, Null, fn_code @ arg_codes @ [ I (call_uid, call_insn) ])
+      else
+        (ret_ty, Ll.Id call_uid, fn_code @ arg_codes @ [ I (call_uid, call_insn) ])
+  | Bop (bop, left_node, right_node) ->
+      let lty, lop, lcode = cmp_exp c left_node in
+      let rty, rop, rcode = cmp_exp c right_node in
+      let res_ty =
+        match typ_of_binop bop with
+        | (t1, _t2, tret) -> cmp_ty tret
+      in
+      let uid = gensym "binop" in
+      let insn =
+        match bop with
+        | Add  -> Binop (Add, lty, lop, rop)
+        | Sub  -> Binop (Sub, lty, lop, rop)
+        | Mul  -> Binop (Mul, lty, lop, rop)
+        | Shl  -> Binop (Shl, lty, lop, rop)
+        | Shr  -> Binop (Lshr, lty, lop, rop)
+        | Sar  -> Binop (Ashr, lty, lop, rop)
+        | IAnd -> Binop (And, lty, lop, rop)
+        | IOr  -> Binop (Or, lty, lop, rop)
+        | Eq   -> Icmp (Eq, lty, lop, rop)
+        | Neq  -> Icmp (Ne, lty, lop, rop)
+        | Lt   -> Icmp (Slt, lty, lop, rop)
+        | Lte  -> Icmp (Sle, lty, lop, rop)
+        | Gt   -> Icmp (Sgt, lty, lop, rop)
+        | Gte  -> Icmp (Sge, lty, lop, rop)
+        | And  -> Binop (And, lty, lop, rop)
+        | Or   -> Binop (Or, lty, lop, rop)
+      in
+      (res_ty, Ll.Id uid, lcode @ rcode @ [ I (uid, insn) ])
+  | Uop (uop, operand_node) ->
+      let oty, oop, ocode = cmp_exp c operand_node in
+      let res_ty = match typ_of_unop uop with (t1,t2) -> cmp_ty t2 in
+      let uid = gensym "unop" in
+      let insn =
+        match uop with
+        | Neg    -> Binop (Sub, oty, Const 0L, oop)
+        | Bitnot -> Binop (Xor, oty, oop, Const (-1L))
+        | Lognot -> Binop (Xor, oty, oop, Const 1L)
+      in
+      (res_ty, Ll.Id uid, ocode @ [ I (uid, insn) ])
+  | _ -> failwith "Invalid expression for cmp_exp"
 
 (* Compile a statement in context c with return typ rt. Return a new context, 
    possibly extended with new local bindings, and the instruction stream
@@ -335,16 +450,127 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
  *)
 
 let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
+  let ends_with_terminator (s:stream) : bool =
+    match List.rev s with
+    | (T _)::_ -> true
+    | _ -> false
+  in
   match stmt.elt with
-    | Ret Some(exp_node) ->
-      let compiled_exp = cmp_exp c exp_node in
-      let (ty, op, code_stream) = compiled_exp in
+  | Ret Some(exp_node) ->
+      let (ty, op, code_stream) = cmp_exp c exp_node in
       let ret_elt = T (Ret (ty, Some op)) in
       (c, code_stream >:: ret_elt)
-    | Ret None -> 
+  | Ret None ->
       let ret_elt = T (Ret (Void, None)) in
       (c, [ret_elt])
-    | _ -> failwith "cmp_stmt not implemented"
+  | Decl (name, init_node) ->
+      (* compile initializer first for type *)
+      let (ll_ty, init_op, init_code) = cmp_exp c init_node in
+      let alloca_uid = gensym ("alloca_" ^ name) in
+      let store_uid = gensym ("store_" ^ name) in
+      let alloc_e = E (alloca_uid, Alloca ll_ty) in
+      (* let store_i = (store_uid, Store (ll_ty, init_op, Id alloca_uid)) in *)
+      let new_ctx = Ctxt.add c name (ll_ty, Id alloca_uid) in
+      (new_ctx, init_code @ [ I (store_uid, Store (ll_ty, init_op, Id alloca_uid)) ] |> fun s -> alloc_e :: s)
+  | Assn (lhs_node, rhs_node) ->
+      begin match lhs_node.elt with
+      | Id id ->
+          let (rhs_ty, rhs_op, rhs_code) = cmp_exp c rhs_node in
+          let (lhs_ty, lhs_ptr) = Ctxt.lookup id c in
+          let store_uid = gensym "store_assign" in
+          let store_insn = Store (lhs_ty, rhs_op, lhs_ptr) in
+          (c, rhs_code @ [ I (store_uid, store_insn) ])
+      | Index (arr_node, index_node) ->
+          let (arr_ty, arr_op, arr_code) = cmp_exp c arr_node in
+          let (_, index_op, index_code) = cmp_exp c index_node in
+          let elem_ty =
+            match arr_ty with
+            | Ptr (Struct [I64; Array (0, t)]) -> t
+            | _ -> failwith "Assignment to index of non-array type"
+          in
+          let gep_uid = gensym "assign_index_ptr" in
+          let gep_insn = Gep (Struct [I64; Array (0, elem_ty)], arr_op, [Const 0L; Const 1L; index_op]) in
+          let (rhs_ty, rhs_op, rhs_code) = cmp_exp c rhs_node in
+          let store_uid = gensym "store_index" in
+          let store_insn = Store (elem_ty, rhs_op, Id gep_uid) in
+          (c, arr_code @ index_code @ rhs_code @ [ I (gep_uid, gep_insn); I (store_uid, store_insn) ])
+      | _ -> failwith "Left-hand-side of assignment must be identifier or index"
+      end
+  | SCall (fn_node, arg_nodes) ->
+      let call_node = no_loc (Call (fn_node, arg_nodes)) in
+      let (_, _, call_code) = cmp_exp c call_node in
+      (c, call_code)
+  | If (cond_node, then_stmts, else_stmts) ->
+      let then_lbl = gensym "then" in
+      let else_lbl = gensym "else" in
+      let end_lbl = gensym "ifend" in
+      let (_, cond_op, cond_code) = cmp_exp c cond_node in
+
+      let ( _ctx_then, then_stream ) = cmp_block c rt then_stmts in
+      let then_stream =
+        if (ends_with_terminator then_stream) then then_stream
+        else then_stream @ [ T (Br end_lbl) ]
+      in
+
+      let ( _ctx_else, else_stream ) = cmp_block c rt else_stmts in
+      let else_stream =
+        if (ends_with_terminator else_stream) then else_stream
+        else else_stream @ [ T (Br end_lbl) ]
+      in
+
+      let stream =
+        cond_code @
+        [ T (Cbr (cond_op, then_lbl, else_lbl))
+        ; L then_lbl ] @ then_stream @
+        [ L else_lbl ] @ else_stream @
+        [ L end_lbl ]
+      in
+      (c, stream)
+  | While (cond_node, body_stmts) ->
+      let cond_lbl = gensym "while_cond" in
+      let body_lbl = gensym "while_body" in
+      let end_lbl = gensym "while_end" in
+
+      let (_, cond_op, cond_code) = cmp_exp c cond_node in
+      let ( _ctx_body, body_stream ) = cmp_block c rt body_stmts in
+      let body_stream =
+        if (ends_with_terminator body_stream) then body_stream
+        else body_stream @ [ T (Br cond_lbl) ]
+      in
+
+      let stream =
+        [ T (Br cond_lbl)
+        ; L cond_lbl ] @ cond_code @
+        [ T (Cbr (cond_op, body_lbl, end_lbl))
+        ; L body_lbl ] @ body_stream @
+        [ L end_lbl ]
+      in
+      (c, stream)
+  | For (init_decls, cond_opt, post_opt, body_stmts) ->
+      (* compile initial declarations *)
+      let (ctx_after_inits, init_stream) =
+        List.fold_left (fun (ctx_acc, s_acc) vdecl ->
+          let stmt_node = no_loc (Decl vdecl) in
+          let (ctx', s') = cmp_stmt ctx_acc rt stmt_node in
+          (ctx', s_acc @ s')
+        ) (c, []) init_decls
+      in
+      (* build while condition: if missing -> true *)
+      let cond_node = match cond_opt with
+        | Some cn -> cn
+        | None -> no_loc (CBool true)
+      in
+      (* build body with optional post appended *)
+      let body_with_post =
+        match post_opt with
+        | Some post_stmt -> body_stmts @ [post_stmt]
+        | None -> body_stmts
+      in
+      (* compile the while constructed from the components *)
+      let while_stmt = no_loc (While (cond_node, body_with_post)) in
+      let (ctx_after_while, while_stream) = cmp_stmt ctx_after_inits rt while_stmt in
+      (c, init_stream @ while_stream)
+  | _ -> failwith "Invalid statement for cmp_stmt"
 
 (* Compile a series of statements *)
 and cmp_block (c:Ctxt.t) (rt:Ll.ty) (stmts:Ast.block) : Ctxt.t * stream =
@@ -379,7 +605,7 @@ let cmp_global_ctxt (c:Ctxt.t) (p:Ast.prog) : Ctxt.t =
     match c with 
       | Ast.Gvdecl {elt={name; init}; loc=_} -> 
           let ty = match init.elt with
-            | CNull rty -> cmp_rty rty
+            | CNull rty -> cmp_ty (TRef rty)
             | CBool _ -> cmp_ty TBool
             | CInt _ -> cmp_ty TInt
             | CStr _ -> cmp_ty (TRef RString)
@@ -387,11 +613,12 @@ let cmp_global_ctxt (c:Ctxt.t) (p:Ast.prog) : Ctxt.t =
             | _ -> failwith "Invalid global initializer"
           in
           Ctxt.add acc name (ty, Gid name)
-      | Gfdecl {elt={frtyp=ret_ty; fname=fdecl_name; args=fdecl_args; body=_}; loc=_} -> 
+      | Ast.Gfdecl {elt={frtyp=ret_ty; fname=fdecl_name; args=fdecl_args; body=_}; loc=_} -> 
           Ctxt.add acc fdecl_name 
             (Ptr (Fun (List.map (fun (ty, _) -> cmp_ty ty) fdecl_args, cmp_ret_ty ret_ty)), Gid fdecl_name)
     ) c p in
   c@new_context
+
 (* Compile a function declaration in global context c. Return the LLVMlite cfg
    and a list of global declarations containing the string literals appearing
    in the function.
@@ -405,15 +632,64 @@ let cmp_global_ctxt (c:Ctxt.t) (p:Ast.prog) : Ctxt.t =
  *)
 
 let cmp_fdecl (c:Ctxt.t) (f:Ast.fdecl node) : Ll.fdecl * (Ll.gid * Ll.gdecl) list =
-  (* only creating correct signature*)
   let ll_ret_t = cmp_ret_ty f.elt.frtyp in
-  let ll_args = List.map (fun (ty, id) -> (cmp_ty ty, id)) f.elt.args in
-  let generated_stream =
-    List.fold_left (fun (acc: (Ctxt.t * stream)) (stmt_node: stmt node) ->
-      let new_c, stmt_stream = cmp_stmt c ll_ret_t stmt_node in
-      (new_c, (snd acc) >@ stmt_stream)
-    ) (c, []) f.elt.body in
-  let final_c, body_stream = generated_stream in
+
+  (* (ty, id) list *)
+  let param_pairs = f.elt.args in
+
+  let ll_param_tys = List.map (fun (ty, _) -> cmp_ty ty) param_pairs in
+  (* create fresh uids for incoming parameter values (are the function parameters as seen by LLVM) *)
+  let param_uids = List.map (fun (_, id) -> gensym id) param_pairs in
+
+  (* start with provided context (globals and functions) *)
+  let ctx0 = c in
+
+  (* For each parameter: emit an alloca (entry), store the incoming param into
+     the alloca (entry), and extend the context to bind the source var name to
+     the alloca Id. Build a list of E entries for the entry block. *)
+  let entry_es, ctx_with_params =
+    List.fold_left2
+      (fun (es, ctx) (ty, id) param_uid ->
+         let ll_ty = cmp_ty ty in
+         let alloca_uid = gensym ("alloca_" ^ id) in
+         let store_uid = gensym ("store_" ^ id) in
+         let alloc_e = E (alloca_uid, Alloca ll_ty) in
+         let store_e = E (store_uid, Store (ll_ty, Id param_uid, Id alloca_uid)) in
+         let new_ctx = Ctxt.add ctx id (ll_ty, Id alloca_uid) in
+         (es @ [alloc_e; store_e], new_ctx)
+      ) ([], ctx0) param_pairs param_uids
+  in
+
+  (* compile the body using the extended context *)
+  let _final_ctx, body_stream = cmp_block ctx_with_params ll_ret_t f.elt.body in
+
+  (* ensure entry block has a terminator: append a default return if needed *)
+  let has_terminator =
+    match List.rev body_stream with
+    | (T _)::_ -> true
+    | _ -> false
+  in
+  let default_ret =
+    match ll_ret_t with
+    | Void -> T (Ret (Void, None))
+    | I64  -> T (Ret (I64, Some (Const 0L)))
+    | I1   -> T (Ret (I1, Some (Const 0L)))
+    | Ptr _ -> T (Ret (ll_ret_t, Some Null))
+    | _ -> T (Ret (ll_ret_t, Some Null))
+  in
+  let body_stream =
+    if has_terminator then body_stream else body_stream @ [default_ret]
+  in
+
+  (* full instruction stream: entry hoisted entry_es followed by body_stream *)
+  let full_stream = entry_es @ body_stream in
+
+  (* build cfg and collect any hoisted globals (e.g., string literals) *)
+  let cfg, gs = cfg_of_stream full_stream in
+
+  let fdecl = { f_ty = (ll_param_tys, ll_ret_t); f_param = param_uids; f_cfg = cfg } in
+  (fdecl, gs)
+
 
 (* Compile a global initializer, returning the resulting LLVMlite global
    declaration, and a list of additional global declarations.
@@ -429,12 +705,11 @@ let cmp_fdecl (c:Ctxt.t) (f:Ast.fdecl node) : Ll.fdecl * (Ll.gid * Ll.gdecl) lis
 
 let rec cmp_gexp (c: Ctxt.t) (e:Ast.exp node) : Ll.gdecl * (Ll.gid * Ll.gdecl) list =
   match e.elt with 
-    | CNull rty -> (cmp_rty rty, GNull), []
+    | CNull rty -> (cmp_ty (TRef rty), GNull), []
     | CBool b -> (I1, GInt (if b then 1L else 0L)), []
     | CInt i -> (I64, GInt i), []
     | CStr s -> (Array (String.length s, I8), GString s), []
-    | CArr (ty, elts) -> 
-        failwith "not implemented"
+    | CArr (ty, elts) -> failwith "not implemented (TODO task 9)"
     | _ -> failwith "Invalid global initializer in expression"
 
 (* Oat internals function context ------------------------------------------- *)
