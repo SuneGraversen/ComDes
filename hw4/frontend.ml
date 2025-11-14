@@ -344,29 +344,41 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
       let elem_ty = cmp_ty ty in
       (* for each: compute value, gep to element and store *)
       let codes =
-        List.fold_left (fun acc elt_node ->
+        List.fold_left (fun (index, acc) elt_node ->
           let ety, eop, ecode = cmp_exp c elt_node in
           (* element type should match ety and elem_ty *)
           let gep_uid = gensym "arr_elt_ptr" in
-          let gep_insn = Gep (Struct [I64; Array (0, elem_ty)], arr_op, [Const 0L; Const 1L; eop]) in
+          let gep_insn = Gep (Struct [I64; Array (0, elem_ty)], arr_op, [Const 0L; Const 1L; Const (Int64.of_int index)]) in
           let store_uid = gensym "store_arr_elt" in
           let store_insn = Store (elem_ty, eop, Id gep_uid) in
-          acc @ ecode @ [ I (gep_uid, gep_insn); I (store_uid, store_insn) ]
-        ) [] elts
+          (index + 1, acc @ ecode @ [ I (gep_uid, gep_insn); I (store_uid, store_insn) ])
+        ) (0, []) elts
       in
-      (arr_ty, arr_op, alloc_code @ codes)
+      (arr_ty, arr_op, alloc_code >@ snd codes)
   | NewArr (ty, size_node) ->
       let _, size_op, size_code = cmp_exp c size_node in
       let arr_ty, arr_op, alloc_code = oat_alloc_array ty size_op in
-      (arr_ty, arr_op, size_code @ alloc_code)
+      (arr_ty, arr_op, size_code >@ alloc_code)
   | Id id ->
-      let ll_ty, ll_op = Ctxt.lookup id c in
-      let load_uid = gensym "load_id" in
-      let load_insn = Load (ll_ty, ll_op) in
-      let new_ll_ty = match ll_ty with
-        | Ptr t -> t
-        | _ -> failwith "Id does not refer to a pointer type" in
-      (new_ll_ty, Ll.Id load_uid, [ I (load_uid, load_insn) ])
+      (
+        let ll_ty, ll_op = Ctxt.lookup id c in
+        let load_uid = gensym "load_id" in
+        (*let load_insn = Load (ll_ty, ll_op) in
+        let new_ll_ty = match ll_ty with
+          | Ptr t -> t
+          | _ -> failwith "Id does not refer to a pointer type" in
+        (new_ll_ty, Ll.Id load_uid, [ I (load_uid, load_insn) ]) *)
+        match ll_ty with
+        | Ptr (Array (_, arr_type)) ->
+          (* just resolving ptr to arrays as arrays won't make load work*)
+            (Ptr arr_type, Ll.Id load_uid, [
+              I (load_uid, Bitcast (ll_ty, ll_op, Ptr arr_type))
+            ])
+        | Ptr t ->
+            let load_insn = Load (ll_ty, ll_op) in
+            (t, Ll.Id load_uid, [ I (load_uid, load_insn) ])
+        | _ -> failwith "Id does not refer to a pointer type"
+      )
   | Index (arr_node, index_node) ->
       let arr_ty, arr_op, arr_code = cmp_exp c arr_node in
       let _, index_op, index_code = cmp_exp c index_node in
@@ -737,7 +749,28 @@ let rec cmp_gexp (c: Ctxt.t) (e:Ast.exp node) : Ll.gdecl * (Ll.gid * Ll.gdecl) l
       let str_init = (Array (String.length s + 1, I8), GString s) in
       (Ptr I8, GBitcast (Ptr (Array (String.length s + 1, I8)), GGid str_sym, Ptr I8)),
       [(str_sym, str_init)]
-    | CArr (ty, elts) -> failwith "not implemented (TODO task 9)"
+    | CArr (ty, elems) -> 
+      let arr_ty = cmp_ty ty in
+      let elem_gdecls, extra_gdecls =
+        List.fold_right (fun elt_node (gdecls_acc, extra_acc) ->
+          let gdecl, extra = cmp_gexp c elt_node in
+          (gdecl :: gdecls_acc, extra @ extra_acc)
+        ) elems ([], [])
+      in
+
+      let arr_name = gensym "g_arr" in
+
+      (* store actual struct as perifery, and cast result with bitcast*)
+      let struct_format = Struct [I64; Array (List.length elems, arr_ty)] in
+      let ginit_arr = GArray elem_gdecls in
+      let pointer_format = Struct [I64; Array (0, arr_ty)] in
+
+
+      (Ptr pointer_format, (
+        GBitcast (Ptr struct_format, GGid arr_name, Ptr pointer_format)
+      )), ((arr_name, (struct_format, GStruct [(I64, GInt (Int64.of_int (List.length elems))); 
+          (Array (List.length elems, arr_ty), ginit_arr)])) :: extra_gdecls)
+      
     | _ -> failwith "Invalid global initializer in expression"
 
 (* Oat internals function context ------------------------------------------- *)
