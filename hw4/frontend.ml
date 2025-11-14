@@ -389,10 +389,12 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
         | _ -> failwith "Index on non-array type"
       in
       let gep_uid = gensym "index_ptr" in
-      let gep_insn = Gep (Struct [I64; Array (0, elem_ty)], arr_op, [Const 0L; Const 1L; index_op]) in
+      let gep_insn = Gep (arr_ty, arr_op, [Const 0L; Const 1L; index_op]) in
       let load_uid = gensym "load_index" in
-      let load_insn = Load (elem_ty, Id gep_uid) in
-      (elem_ty, Ll.Id load_uid, arr_code >@ index_code >@ [ I (gep_uid, gep_insn); I (load_uid, load_insn) ])
+      let load_insn = Load (Ptr elem_ty, Id gep_uid) in
+      (elem_ty, Ll.Id load_uid, 
+        arr_code >@ index_code >@ [ I (gep_uid, gep_insn)] >@ 
+        [I (load_uid, load_insn) ])
   | Call (fn_node, arg_nodes) ->
       let fn_ty, fn_op, fn_code = cmp_exp c fn_node in
       (*let (param_tys, ret_ty) =
@@ -528,11 +530,11 @@ let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
             | _ -> failwith "Assignment to index of non-array type"
           in
           let gep_uid = gensym "assign_index_ptr" in
-          let gep_insn = Gep (Struct [I64; Array (0, elem_ty)], arr_op, [Const 0L; Const 1L; index_op]) in
+          let gep_insn = Gep (arr_ty, arr_op, [Const 0L; Const 1L; index_op]) in
           let (rhs_ty, rhs_op, rhs_code) = cmp_exp c rhs_node in
           let store_uid = gensym "store_index" in
           let store_insn = Store (elem_ty, rhs_op, Id gep_uid) in
-          (c, arr_code >@ index_code >@ rhs_code >@ [ I (gep_uid, gep_insn); I (store_uid, store_insn) ])
+          (c, arr_code >@ index_code >@ rhs_code >@ [ I (gep_uid, gep_insn)]  >@ [I (store_uid, store_insn) ])
       | _ -> failwith "Left-hand-side of assignment must be identifier or index"
       end
   | SCall (fn_node, arg_nodes) ->
@@ -603,7 +605,7 @@ let rec cmp_stmt (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt.t * stream =
       (* build body with optional post appended *)
       let body_with_post =
         match post_opt with
-        | Some post_stmt -> body_stmts >@ [post_stmt]
+        | Some post_stmt -> body_stmts @ [post_stmt]
         | None -> body_stmts
       in
       (* compile the while constructed from the components *)
