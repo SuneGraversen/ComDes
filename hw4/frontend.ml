@@ -316,12 +316,26 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
       let ll_ty = cmp_ty TInt in
       (ll_ty, Ll.Const i, [])
   | CStr s ->
-      let str_gid = gensym "str" in
+      (*let str_gid = gensym "str_lit" in
       let str_ty = Array (String.length s + 1, I8) in
       let gdecl : Ll.gdecl = (str_ty, GString s) in
       let gep_uid = gensym "str_ptr" in
       let gep_insn = Gep (str_ty, Gid str_gid, [Const 0L; Const 0L]) in
-      (Ll.Ptr I8, Ll.Id gep_uid, [ G (str_gid, gdecl); I (gep_uid, gep_insn) ])
+      (Ll.Ptr I8, Ll.Id gep_uid, [ G (str_gid, gdecl); I (gep_uid, gep_insn) ])*)
+      let str_ty = Array (String.length s + 1, I8) in
+      let str_gid = gensym "str_lit" in
+      let gdecl : Ll.gdecl = (str_ty, GString s) in
+
+      let lit_inst = [G (str_gid, gdecl)] in
+
+      let str_star_gid = gensym "str_lit_i8_ptr" in
+      let str_inst = [G (str_star_gid, (Ptr I8, GBitcast (Ptr str_ty, GGid str_gid, Ptr I8)))] in
+      
+      let local_sym = gensym "l_str" in
+      let local_inst = [I (local_sym, Load (Ptr (Ptr I8), Gid str_star_gid))] in
+
+      (Ptr I8, Id local_sym, lit_inst >@ str_inst >@ local_inst)
+
   | CArr (ty, elts) ->
       (* build a static-sized array at runtime *)
       let len = Int64.of_int (List.length elts) in
@@ -717,7 +731,12 @@ let rec cmp_gexp (c: Ctxt.t) (e:Ast.exp node) : Ll.gdecl * (Ll.gid * Ll.gdecl) l
     | CNull rty -> (cmp_ty (TRef rty), GNull), []
     | CBool b -> (I1, GInt (if b then 1L else 0L)), []
     | CInt i -> (I64, GInt i), []
-    | CStr s -> (Array (String.length s + 1, I8), GString s), []
+    (*| CStr s -> (Array (String.length s + 1, I8), GString s), []*)
+    | CStr s ->
+      let str_sym = gensym "global_str" in
+      let str_init = (Array (String.length s + 1, I8), GString s) in
+      (Ptr I8, GBitcast (Ptr (Array (String.length s + 1, I8)), GGid str_sym, Ptr I8)),
+      [(str_sym, str_init)]
     | CArr (ty, elts) -> failwith "not implemented (TODO task 9)"
     | _ -> failwith "Invalid global initializer in expression"
 
