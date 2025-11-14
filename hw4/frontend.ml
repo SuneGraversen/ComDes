@@ -348,10 +348,10 @@ let rec cmp_exp (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.operand * stream =
           let ety, eop, ecode = cmp_exp c elt_node in
           (* element type should match ety and elem_ty *)
           let gep_uid = gensym "arr_elt_ptr" in
-          let gep_insn = Gep (Struct [I64; Array (0, elem_ty)], arr_op, [Const 0L; Const 1L; Const (Int64.of_int index)]) in
+          let gep_insn = Gep (Ptr(Struct [I64; Array (0, elem_ty)]), arr_op, [Const 0L; Const 1L; Const (Int64.of_int index)]) in
           let store_uid = gensym "store_arr_elt" in
           let store_insn = Store (elem_ty, eop, Id gep_uid) in
-          (index + 1, acc @ ecode @ [ I (gep_uid, gep_insn); I (store_uid, store_insn) ])
+          (index + 1, acc >@ ecode >@ [ I (gep_uid, gep_insn)] >@ [I (store_uid, store_insn) ])
         ) (0, []) elts
       in
       (arr_ty, arr_op, alloc_code >@ snd codes)
