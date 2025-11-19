@@ -47,11 +47,61 @@ let typ_of_unop : Ast.unop -> Ast.ty * Ast.ty = function
       (Don't forget about OCaml's 'and' keyword.)
 *)
 let rec subtype (c : Tctxt.t) (t1 : Ast.ty) (t2 : Ast.ty) : bool =
-  failwith "todo: subtype"
-
+  match t1 with
+      TInt -> (function TInt -> true | _ -> false) t2
+    | TBool -> (function TBool -> true | _ -> false) t2
+    | TNullRef rty1 -> 
+        (function
+          | TNullRef rty2 -> subtype_ref c (rty1) (rty2)
+          | _ -> false) t2
+    | TRef rty1 -> (function 
+      | TRef rty2 | TNullRef rty2 -> subtype_ref c (rty1) (rty2)
+      | _ -> false) t2
+    
 (* Decides whether H |-r ref1 <: ref2 *)
 and subtype_ref (c : Tctxt.t) (t1 : Ast.rty) (t2 : Ast.rty) : bool =
-  failwith "todo: subtype_ref"
+  let rec struct_sub (c : Tctxt.t) (s1 : Ast.id) (s2 : Ast.id) : bool =
+    let rec inner_aux (flds2: Ast.field list) : bool =
+      match flds2 with
+      | [] -> true
+      | h::t -> 
+        match Tctxt.lookup_field_option s1 h.fieldName c with
+        | None -> false
+        | Some ty1 ->
+          if ty1 = h.ftyp then inner_aux t else false in
+    try 
+      let (st2_def) = Tctxt.lookup_struct s2 c in
+      (* each element in t2 must be present in t1*)
+      inner_aux st2_def
+    with Not_found -> false in
+    
+
+  match t1 with
+    RString -> (function RString -> true | _ -> false) t2
+    | RArray ty1 -> (function 
+        | RArray ty2 -> ty1 = ty2 (*invariant arrays*)
+        | _ -> false) t2
+    | RStruct s1 -> (function 
+        | RStruct s2 -> struct_sub c s1 s2
+        | _ -> false) t2
+    | RFun (arg_tys1, ret_ty1) -> (function
+        | RFun (arg_tys2, ret_ty2) -> 
+          let args_contravariant =
+            List.length arg_tys1 = List.length arg_tys2 &&
+            List.fold_left (fun acc (ty1, ty2) -> acc && if (subtype c ty2 ty1) then true 
+              else false
+              ) true (List.combine arg_tys1 arg_tys2) in
+            let ret_covariant = subtype_rt c ret_ty1 ret_ty2  in
+            args_contravariant && ret_covariant
+        | _ -> false) t2
+(* Decides whether H |-r? ref1 <: ref2  (nullable references) *)
+and subtype_rt (c : Tctxt.t) (t1 : Ast.ret_ty) (t2 : Ast.ret_ty) : bool =
+  match t1 with
+    RetVoid -> (function RetVoid -> true | _ -> false) t2
+    | RetVal retty1 -> 
+      (function
+        RetVal retty2 -> subtype c retty1 retty2
+        | RetVoid -> false) t2
 
 
 (* well-formed types -------------------------------------------------------- *)
