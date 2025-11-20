@@ -120,7 +120,24 @@ and subtype_rt (c : Tctxt.t) (t1 : Ast.ret_ty) (t2 : Ast.ret_ty) : bool =
     - tc contains the structure definition context
  *)
 let rec typecheck_ty (l : 'a Ast.node) (tc : Tctxt.t) (t : Ast.ty) : unit =
-  failwith "todo: implement typecheck_ty"
+  match t with 
+    TInt | TBool -> ()
+    | TRef rty | TNullRef rty -> typecheck_ref l tc rty
+and typecheck_ref (l : 'a Ast.node) (tc : Tctxt.t) (t : Ast.rty) : unit =
+  match t with
+    RString -> ()
+    | RArray inner_ty -> typecheck_ty l tc inner_ty
+    | RStruct struct_id -> 
+      (match (lookup_struct_option struct_id tc) with
+        Some _ -> ()
+        | None -> ignore (type_error l "Struct "^struct_id ^" not found"))
+    | RFun (arg_tys, ret_ty) ->
+      let _ = typecheck_rt l tc ret_ty in
+      List.fold_left (fun _ arg -> typecheck_ty l tc arg) () arg_tys
+and typecheck_rt (l : 'a Ast.node) (tc : Tctxt.t) (t : Ast.ret_ty) : unit =
+  match t with
+     RetVoid -> ()
+    | RetVal ty -> typecheck_ty l tc ty
 
 (* typechecking expressions ------------------------------------------------- *)
 (* Typechecks an expression in the typing context c, returns the type of the
@@ -148,7 +165,121 @@ let rec typecheck_ty (l : 'a Ast.node) (tc : Tctxt.t) (t : Ast.ty) : unit =
 
 *)
 let rec typecheck_exp (c : Tctxt.t) (e : Ast.exp node) : Ast.ty =
-  failwith "todo: implement typecheck_exp"
+  match e.elt with 
+    | CNull rty -> ignore (typecheck_ref e c rty = ()); TNullRef rty
+    | CBool _ -> TBool
+    | CInt _ -> TInt
+    | CStr _ -> TRef RString
+    (* BOPs and UOPs *)
+    | Bop (binop, lhs, rhs) -> (
+      let lhs_typ = typecheck_exp c lhs in
+      let rhs_typ = typecheck_exp c rhs in
+      (* we need to handle neq and eq differently*)
+      match binop with
+        | Eq -> 
+          if (subtype c lhs_typ rhs_typ && subtype c rhs_typ lhs_typ) then TBool
+            else type_error e "Equality operands must be of the same type"
+        | Neq -> 
+          if (subtype c lhs_typ rhs_typ && subtype c rhs_typ lhs_typ) then TBool
+            else type_error e "Inequality operands must be of the same type"
+        | _ -> 
+          let (lhs_typ_exp, rhs_typ_exp, ret_typ) = typ_of_binop binop in
+          if not (lhs_typ = lhs_typ_exp) then type_error e "Left-hand side type mismatch";
+          if not (rhs_typ = rhs_typ_exp) then type_error e "Right-hand side type mismatch";
+          ret_typ)
+    | Uop (unop, exp) ->
+      let (exp_typ_exp, ret_typ) = typ_of_unop unop in
+      let exp_typ = typecheck_exp c exp in
+      if not (exp_typ = exp_typ_exp) then type_error e "Operand type mismatch";
+      ret_typ
+    | Id id -> (
+      match Tctxt.lookup_option id c with
+        | Some ty -> ty
+        | None -> type_error e ("Id: " ^ id ^ " is not present in scope") )
+    | CArr (prim_ty, exp_list) -> (
+      ignore (typecheck_ty e c prim_ty);
+      let exp_types = List.map (fun x -> typecheck_exp c x) exp_list in
+      ignore (List.fold_left (fun acc x -> acc && (subtype c x prim_ty)) true exp_types);
+      (* no exceptions thrown through raise_error => valid*)
+      TRef (RArray prim_ty) )
+    | NewArr (prim_ty, len_exp, free_id, init_exp) -> (
+      typecheck_ty e c prim_ty;
+      (* check that free_id is not in scope *)
+      (Tctxt.lookup_option free_id c |> function
+      | Some _ -> type_error e ("Free identifier " ^ free_id ^ " is already in scope")
+      | None -> ());
+      let len_ty = typecheck_exp c len_exp in
+      if not (len_ty = TInt) then
+        type_error e "Length expression must be of type int";
+      let init_ty = typecheck_exp c init_exp in
+      if not (subtype (add_local c free_id TInt) init_ty prim_ty) then
+        type_error e "Initializer expression must be of the array element type";
+      TRef (RArray prim_ty) )
+    | Index (arr_exp, index_exp) ->
+      let index_ty = typecheck_exp c index_exp in
+      if not (subtype c index_ty TInt) then
+        type_error e "Index expression must be of type int";
+      let arr_ty = typecheck_exp c arr_exp in
+      (match arr_ty with
+       | TRef (RArray elem_ty) -> elem_ty
+       | _ -> type_error e "Indexing a non-array type")
+    | Length (arr_exp) ->
+      let arr_ty = typecheck_exp c arr_exp in
+      (match arr_ty with
+       | TRef (RArray _) -> TInt
+       | _ -> type_error e "Length applied to a non-array type")
+    | CStruct (struct_id, field_exp_pairs) -> (
+      match lookup_struct_option struct_id c with
+        | None ->
+          type_error e ("Struct " ^ struct_id ^ " is not defined")
+        | Some struct_fields -> 
+          let sorted_fields_def = List.sort (fun f1 f2 -> String.compare f1.fieldName f2.fieldName) struct_fields in
+          let sorted_fields_exp = List.sort (fun (fname1, _) (fname2, _) -> String.compare fname1 fname2) (field_exp_pairs) in
+          if List.length sorted_fields_def <> List.length sorted_fields_exp then
+            type_error e "Struct field count mismatch"
+          else
+            List.iter2 (fun def_field (exp_field_name, exp_field_exp) ->
+              if def_field.fieldName <> exp_field_name then
+                type_error e ("Struct field name mismatch: expected " ^ def_field.fieldName ^ " but got " ^ exp_field_name)
+              else
+                let exp_field_typ = typecheck_exp c exp_field_exp in
+                if not (subtype c exp_field_typ def_field.ftyp) then
+                  type_error e ("Struct field type mismatch for field " ^ def_field.fieldName)
+            ) sorted_fields_def sorted_fields_exp;
+          TRef (RStruct struct_id)
+    )
+    | Proj (struct_exp, field_name) -> (
+      let struct_ty = typecheck_exp c struct_exp in
+      match struct_ty with
+      | TRef (RStruct struct_id) -> (
+        match lookup_struct_option struct_id c with
+        | None -> type_error e ("Struct " ^ struct_id ^ " is not defined")
+        | Some struct_fields -> (
+          match List.find_opt (fun f -> f.fieldName = field_name) struct_fields with
+          | None -> type_error e ("Field " ^ field_name ^ " not found in struct " ^ struct_id)
+          | Some field -> field.ftyp
+        )
+      )
+      | _ -> type_error e "Projection applied to a non-struct type"
+    )
+    | Call (func_exp, arg_list) -> (
+      let func_typ = typecheck_exp c func_exp in
+      match func_typ with
+        | TRef (RFun (def_arg_types, ret_ty)) -> (
+          if not (List.length def_arg_types = List.length arg_list) then
+            type_error e "Argument count mismatch"
+          else
+            List.iter2 (fun def_arg_ty arg_exp ->
+              let arg_ty = typecheck_exp c arg_exp in
+              if not (subtype c arg_ty def_arg_ty) then
+                type_error e "Argument type mismatch"
+            ) def_arg_types arg_list;
+            match ret_ty with
+              | RetVoid -> type_error e "Void function called in expression"
+              | RetVal ty -> ty
+        )
+        | _ -> type_error e "Calling a non-function type"
+    )
 
 (* statements --------------------------------------------------------------- *)
 

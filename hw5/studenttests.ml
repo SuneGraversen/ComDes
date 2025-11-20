@@ -27,5 +27,38 @@ let provided_tests : suite = [
                                                   { fieldName = "y"; ftyp = Ast.TInt };
                                                   { fieldName = "color"; ftyp = Ast.TInt } ] in
       subtype c (TRef (Ast.RStruct "Point")) (TRef (Ast.RStruct "ColoredPoint"))) false);
+    ("check arr constant 3 ints", assert_eqf (fun () -> 
+      typecheck_exp Tctxt.empty 
+        (Ast.no_loc (Ast.CArr (TInt, [Ast.no_loc (Ast.CInt 1L); Ast.no_loc (Ast.CInt 2L); Ast.no_loc (Ast.CInt 3L)])))) (TRef (Ast.RArray TInt)));
   ])
 ] 
+
+let more_typecheck_tests : suite = [
+  Test ("(stud); typecheck_exp tests", [
+    ("int literal", assert_eqf (fun () -> typecheck_exp Tctxt.empty (Ast.no_loc (Ast.CInt 42L))) Ast.TInt);
+    ("bool literal", assert_eqf (fun () -> typecheck_exp Tctxt.empty (Ast.no_loc (Ast.CBool true))) Ast.TBool);
+    ("string literal", assert_eqf (fun () -> typecheck_exp Tctxt.empty (Ast.no_loc (Ast.CStr "hi"))) (Ast.TRef Ast.RString));
+    ("null struct typed", assert_eqf (fun () -> let c = Tctxt.empty in
+      let c = Tctxt.add_struct c "Point" [ { Ast.fieldName = "x"; ftyp = Ast.TInt }; { Ast.fieldName = "y"; ftyp = Ast.TInt } ] in
+      typecheck_exp c (Ast.no_loc (Ast.CNull (Ast.RStruct "Point")))) (Ast.TNullRef (Ast.RStruct "Point")));
+    ("local id lookup", assert_eqf (fun () -> let c = Tctxt.add_local Tctxt.empty "x" Ast.TInt in typecheck_exp c (Ast.no_loc (Ast.Id "x"))) Ast.TInt);
+    ("global id lookup", assert_eqf (fun () -> let c = Tctxt.add_global Tctxt.empty "g" Ast.TBool in typecheck_exp c (Ast.no_loc (Ast.Id "g"))) Ast.TBool);
+    ("array of strings", assert_eqf (fun () -> typecheck_exp Tctxt.empty (Ast.no_loc (Ast.CArr (Ast.TRef Ast.RString, [Ast.no_loc (Ast.CStr "a"); Ast.no_loc (Ast.CStr "b")])))) (Ast.TRef (Ast.RArray (Ast.TRef Ast.RString))));
+    ("new array", assert_eqf (fun () -> typecheck_exp Tctxt.empty (Ast.no_loc (Ast.NewArr (Ast.TInt, Ast.no_loc (Ast.CInt 3L), "i", Ast.no_loc (Ast.CInt 0L))))) (Ast.TRef (Ast.RArray Ast.TInt)));
+    ("index array", assert_eqf (fun () -> let arr = Ast.no_loc (Ast.CArr (Ast.TInt, [Ast.no_loc (Ast.CInt 1L); Ast.no_loc (Ast.CInt 2L)])) in typecheck_exp Tctxt.empty (Ast.no_loc (Ast.Index (arr, Ast.no_loc (Ast.CInt 0L))))) Ast.TInt);
+    ("length of array", assert_eqf (fun () -> let arr = Ast.no_loc (Ast.CArr (Ast.TInt, [Ast.no_loc (Ast.CInt 1L)])) in typecheck_exp Tctxt.empty (Ast.no_loc (Ast.Length arr))) Ast.TInt);
+    ("struct literal unordered fields", assert_eqf (fun () -> let c = Tctxt.add_struct Tctxt.empty "Point" [ { Ast.fieldName = "x"; ftyp = Ast.TInt }; { Ast.fieldName = "y"; ftyp = Ast.TInt } ] in
+      typecheck_exp c (Ast.no_loc (Ast.CStruct ("Point", [("y", Ast.no_loc (Ast.CInt 2L)); ("x", Ast.no_loc (Ast.CInt 1L))])))) (Ast.TRef (Ast.RStruct "Point")));
+    ("projection field", assert_eqf (fun () -> let c = Tctxt.add_struct Tctxt.empty "Point" [ { Ast.fieldName = "x"; ftyp = Ast.TInt }; { Ast.fieldName = "y"; ftyp = Ast.TInt } ] in
+      typecheck_exp c (Ast.no_loc (Ast.Proj (Ast.no_loc (Ast.CStruct ("Point", [("x", Ast.no_loc (Ast.CInt 3L)); ("y", Ast.no_loc (Ast.CInt 4L))])), "x")))) Ast.TInt);
+    ("call function returning int", assert_eqf (fun () -> let c = Tctxt.add_global Tctxt.empty "f" (Ast.TRef (Ast.RFun ([Ast.TInt], Ast.RetVal Ast.TInt))) in
+      typecheck_exp c (Ast.no_loc (Ast.Call (Ast.no_loc (Ast.Id "f"), [Ast.no_loc (Ast.CInt 7L)])))) Ast.TInt);
+    ("binary add", assert_eqf (fun () -> typecheck_exp Tctxt.empty (Ast.no_loc (Ast.Bop (Ast.Add, Ast.no_loc (Ast.CInt 1L), Ast.no_loc (Ast.CInt 2L))))) Ast.TInt);
+    ("equality on ints", assert_eqf (fun () -> typecheck_exp Tctxt.empty (Ast.no_loc (Ast.Bop (Ast.Eq, Ast.no_loc (Ast.CInt 1L), Ast.no_loc (Ast.CInt 2L))))) Ast.TBool);
+    ("unary neg", assert_eqf (fun () -> typecheck_exp Tctxt.empty (Ast.no_loc (Ast.Uop (Ast.Neg, Ast.no_loc (Ast.CInt 5L))))) Ast.TInt);
+    ("unary lognot", assert_eqf (fun () -> typecheck_exp Tctxt.empty (Ast.no_loc (Ast.Uop (Ast.Lognot, Ast.no_loc (Ast.CBool false))))) Ast.TBool);
+  ])
+]
+
+(* append our tests to the provided tests so the harness runs them *)
+let provided_tests = provided_tests @ more_typecheck_tests
