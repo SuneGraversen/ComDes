@@ -372,7 +372,12 @@ let typecheck_fdecl (tc : Tctxt.t) (f : Ast.fdecl) (l : 'a Ast.node) : unit =
    constants, but can't mention other global values *)
 
 let create_struct_ctxt (p:Ast.prog) : Tctxt.t =
-  failwith "todo: create_struct_ctxt"
+  let struct_decls_filter = List.filter (fun x -> match x with Ast.Gtdecl _ -> true | _ -> false) p in
+  let struct_decls = List.map (fun x -> match x with Ast.Gtdecl y -> y | _ -> failwith "unreachable") struct_decls_filter in
+  List.fold_left (fun acc dec -> (
+    (typecheck_tdecl acc (fst dec.elt) (snd dec.elt) (dec));
+    Tctxt.add_struct acc (fst dec.elt) (snd dec.elt)
+  )) Tctxt.empty struct_decls
 
 let create_function_ctxt (tc:Tctxt.t) (p:Ast.prog) : Tctxt.t =
   failwith "todo: create_function_ctxt"
