@@ -314,8 +314,109 @@ let rec typecheck_exp (c : Tctxt.t) (e : Ast.exp node) : Ast.ty =
    - You will probably find it convenient to add a helper function that implements the 
      block typecheck rules.
 *)
-let rec typecheck_stmt (tc : Tctxt.t) (s:Ast.stmt node) (to_ret:ret_ty) : Tctxt.t * bool =
-  failwith "todo: implement typecheck_stmt"
+let rec typecheck_block (tc: Tctxt.t) (b: Ast.block) (to_ret: Ast.ret_ty) : Tctxt.t * bool =
+  let (new_tc, (tail_ret, last_return)) = List.fold_left (fun (tc, (prev_acc, prev)) stmt -> 
+    let (updated_tc, stmt_ret) = typecheck_stmt tc stmt to_ret in
+    (updated_tc, (prev_acc || prev, stmt_ret))
+  ) (tc, (false, false)) b in
+  if tail_ret then
+    type_error (List.hd (List.rev b)) "Unreachable code after return statement";
+  (new_tc, last_return)
+
+and typecheck_stmt (tc : Tctxt.t) (s:Ast.stmt node) (to_ret:ret_ty) : Tctxt.t * bool =
+  match s.elt with
+    Decl (id, rhs) -> (
+      let rhs_ty = typecheck_exp tc rhs in
+      (match Tctxt.lookup_option id tc with
+        | Some _ -> type_error s ("Variable "^ id ^ " is already defined in this scope")
+        | None -> ());
+      (Tctxt.add_local tc id rhs_ty, false)
+    )
+    | Assn (lhs, rhs) -> (
+      let lhs_ty = typecheck_exp tc lhs in
+      let rhs_ty = typecheck_exp tc rhs in
+      if not (subtype tc rhs_ty lhs_ty) then
+        type_error s "Assignment type mismatch";
+      (tc, false)
+    )
+    | SCall (func_exp, arg_list) -> (
+      let func_typ = typecheck_exp tc func_exp in
+      if not (match func_typ with TRef (RFun (_, RetVoid)) -> true | _ -> false) then
+        type_error s "Calling a non-function void type in statement";
+      let arg_types = match func_typ with
+        | TRef (RFun (arg_tys, RetVoid)) -> arg_tys
+        | _ -> failwith "unreachable" in
+      if not (List.length arg_types = List.length arg_list) then
+        type_error s "Argument count mismatch in statement call";
+      List.for_all2 (fun def_arg_ty arg_exp ->
+        let arg_ty = typecheck_exp tc arg_exp in
+        if not (subtype tc arg_ty def_arg_ty) then
+          type_error s "Argument type mismatch in statement call";
+        true
+      ) arg_types arg_list |> ignore;
+      (tc, false)
+    )
+    | If (cond_exp, then_blk, else_blk) -> (
+      let cond_ty = typecheck_exp tc cond_exp in
+      if not (subtype tc cond_ty TBool) then
+        type_error s "Condition expression must be of type bool";
+      let (_, then_returns) = typecheck_block tc then_blk to_ret in
+      let (_, else_returns) = typecheck_block tc else_blk to_ret in
+      (tc, then_returns && else_returns)
+    )
+    | Cast (rty, id, exp, then_blk, else_blk) -> (
+      let exp_ty = typecheck_exp tc exp in
+      if not (match exp_ty with TRef _ -> false | TNullRef _ -> true | _ -> false) then
+        type_error s "Cast expression must be of reference type";
+      let cast_ty = TRef rty in
+      let exp_non_null_ty = match exp_ty with
+        | TRef _ -> exp_ty
+        | TNullRef rty -> TRef rty
+        | _ -> failwith "unreachable" in
+      if not (subtype tc exp_non_null_ty cast_ty) then
+        type_error s "Cast expression type mismatch";
+      let tc_with_id = Tctxt.add_local tc id cast_ty in
+      let (_, then_returns) = typecheck_block tc_with_id then_blk to_ret in
+      let (_, else_returns) = typecheck_block tc else_blk to_ret in
+      (tc, then_returns && else_returns)
+    )
+    | While (cond_exp, body_blk) -> (
+      let cond_ty = typecheck_exp tc cond_exp in
+      if not (cond_ty = TBool) then
+        type_error s "Condition expression must be of type bool";
+      let _ = typecheck_block tc body_blk to_ret in
+      (tc, false)
+    )
+    | For (decls, cond_exp_opt, step_stmt_opt, body_blk) -> (
+      let tc_with_decls = List.fold_left (fun acc (id, init_exp) ->
+        let init_ty = typecheck_exp acc init_exp in
+        if Tctxt.lookup_option id acc <> None then
+          type_error s ("Variable "^ id ^ " is already defined in this scope");
+        Tctxt.add_local acc id init_ty
+      ) tc decls in
+      (match cond_exp_opt with
+        | Some cond_exp ->
+          let cond_ty = typecheck_exp tc_with_decls cond_exp in
+          if not (cond_ty = TBool) then
+            type_error s "Condition expression must be of type bool"
+        | None -> ());
+      (match step_stmt_opt with
+        | Some step_stmt -> ignore (typecheck_stmt tc_with_decls step_stmt to_ret) (*not def returns?*)
+        | None -> ());
+      let _ = typecheck_block tc_with_decls body_blk to_ret in
+      (tc, false)
+    )
+    | Ret exp_opt -> (
+      match (to_ret, exp_opt) with
+        | (RetVoid, None) -> (tc, true)
+        | (RetVoid, Some _) -> type_error s "Return expression in void function"
+        | (RetVal ret_ty, Some ret_exp) ->
+          let ret_exp_ty = typecheck_exp tc ret_exp in
+          if not (subtype tc ret_exp_ty ret_ty) then
+            type_error s "Return expression type mismatch";
+          (tc, true)
+        | (RetVal _, None) -> type_error s "Missing return expression in non-void function"
+    )
 
 
 (* struct type declarations ------------------------------------------------- *)
@@ -341,8 +442,15 @@ let typecheck_tdecl (tc : Tctxt.t) id fs  (l : 'a Ast.node) : unit =
     - typechecks the body of the function (passing in the expected return type
     - checks that the function actually returns
 *)
-let typecheck_fdecl (tc : Tctxt.t) (f : Ast.fdecl) (l : 'a Ast.node) : unit =
-  failwith "todo: typecheck_fdecl"
+
+let typecheck_fdecl (tc : Tctxt.t) (f : Ast.fdecl) (l : Ast.fdecl Ast.node) : unit =
+  (* remove duplicate arguments? what*)
+  (* todo: shadow args*)
+  let tc_with_params = List.fold_left (fun acc (ty, id) -> Tctxt.add_local acc id ty) tc f.args in
+  let (final_tc, does_return) = typecheck_block tc_with_params f.body f.frtyp in
+  if not does_return then
+    type_error l ("Function "^ f.fname ^ " does not definitely return")
+  ()
 
 (* creating the typchecking context ----------------------------------------- *)
 
@@ -375,15 +483,44 @@ let create_struct_ctxt (p:Ast.prog) : Tctxt.t =
   let struct_decls_filter = List.filter (fun x -> match x with Ast.Gtdecl _ -> true | _ -> false) p in
   let struct_decls = List.map (fun x -> match x with Ast.Gtdecl y -> y | _ -> failwith "unreachable") struct_decls_filter in
   List.fold_left (fun acc dec -> (
-    (typecheck_tdecl acc (fst dec.elt) (snd dec.elt) (dec));
+    ignore (typecheck_tdecl acc (fst dec.elt) (snd dec.elt) (dec));
+    if (Tctxt.lookup_struct_option (fst dec.elt) acc) <> None then
+      type_error dec ("Struct "^ (fst dec.elt) ^ " is already defined")
+    else
     Tctxt.add_struct acc (fst dec.elt) (snd dec.elt)
   )) Tctxt.empty struct_decls
 
 let create_function_ctxt (tc:Tctxt.t) (p:Ast.prog) : Tctxt.t =
-  failwith "todo: create_function_ctxt"
+  let func_decls_filter = List.filter (fun x -> match x with Ast.Gfdecl _ -> true | _ -> false) p in
+  let func_decls = List.map (fun x -> match x with Ast.Gfdecl y -> y | _ -> failwith "unreachable") func_decls_filter in
+  (* add builtins*)
+  let tc_with_builtins = List.fold_left (fun acc (name, (arg_tys, ret_ty)) ->
+    let func_type = TRef (RFun (arg_tys, ret_ty)) in
+    Tctxt.add_global acc name func_type
+  ) tc builtins in
+  List.fold_left (fun acc (dec : Ast.fdecl node) -> (
+    let func_name = dec.elt.fname in
+    let arg_types = List.map fst dec.elt.args in
+    let ret_type = dec.elt.frtyp in
+    let func_type = TRef (RFun (arg_types, ret_type)) in
+    if (Tctxt.lookup_option func_name acc) <> None then
+      type_error dec ("Function "^ func_name ^ " is already defined")
+    else
+      Tctxt.add_global acc func_name func_type
+  )) tc_with_builtins func_decls
 
 let create_global_ctxt (tc:Tctxt.t) (p:Ast.prog) : Tctxt.t =
-  failwith "todo: create_function_ctxt"
+  let global_decls_filter = List.filter (fun x -> match x with Ast.Gvdecl _ -> true | _ -> false) p in
+  let global_decls = List.map (fun x -> match x with Ast.Gvdecl y -> y | _ -> failwith "unreachable") global_decls_filter in
+  List.fold_left (fun acc dec -> (
+    let g_name = dec.elt.name in
+    let g_init = dec.elt.init in
+    let g_type = typecheck_exp acc g_init in
+    if (Tctxt.lookup_option g_name acc) <> None then
+      type_error dec ("Global variable "^ g_name ^ " is already defined")
+    else
+      Tctxt.add_global acc g_name g_type
+  )) tc global_decls
 
 
 (* This function implements the |- prog and the H ; G |- prog 

@@ -60,5 +60,34 @@ let more_typecheck_tests : suite = [
   ])
 ]
 
+let ctxt_building_tests : suite = [
+  Test ("(stud); ctxt building tests", [
+    ("create_struct_ctxt adds structs", assert_eqf (fun () ->
+        let prog = [
+          Ast.Gtdecl (Ast.no_loc ("Point", [ { Ast.fieldName = "x"; ftyp = Ast.TInt }; { Ast.fieldName = "y"; ftyp = Ast.TInt } ]));
+          Ast.Gtdecl (Ast.no_loc ("ColoredPoint", [ { Ast.fieldName = "x"; ftyp = Ast.TInt }; { Ast.fieldName = "y"; ftyp = Ast.TInt }; { Ast.fieldName = "color"; ftyp = Ast.TInt } ]))
+        ] in
+        let sc = create_struct_ctxt prog in
+        Typechecker.subtype sc (Ast.TRef (Ast.RStruct "ColoredPoint")) (Ast.TRef (Ast.RStruct "Point"))
+      ) true);
+
+    ("create_function_ctxt registers function types", assert_eqf (fun () ->
+        let f : Ast.fdecl = { Ast.frtyp = Ast.RetVal Ast.TInt; Ast.fname = "f"; Ast.args = [(Ast.TInt, "a")]; Ast.body = [] } in
+        let prog = [ Ast.Gfdecl (Ast.no_loc f) ] in
+        let sc = create_struct_ctxt [] in
+        let fc = create_function_ctxt sc prog in
+        Tctxt.lookup_option "f" fc
+      ) (Some (Ast.TRef (Ast.RFun ([Ast.TInt], Ast.RetVal Ast.TInt)))));
+
+    ("create_global_ctxt registers globals with inferred types", assert_eqf (fun () ->
+        let gv : Ast.gdecl = { Ast.name = "g"; Ast.init = Ast.no_loc (Ast.CInt 10L) } in
+        let prog = [ Ast.Gvdecl (Ast.no_loc gv) ] in
+        let sc = create_struct_ctxt [] in
+        let fc = create_function_ctxt sc [] in
+        let tc = create_global_ctxt fc prog in
+        Tctxt.lookup_option "g" tc
+      ) (Some Ast.TInt));
+  ])
+]
 (* append our tests to the provided tests so the harness runs them *)
-let provided_tests = provided_tests @ more_typecheck_tests
+let provided_tests = provided_tests @ more_typecheck_tests @ ctxt_building_tests
