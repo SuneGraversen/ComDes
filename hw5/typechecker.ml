@@ -199,7 +199,9 @@ let rec typecheck_exp (c : Tctxt.t) (e : Ast.exp node) : Ast.ty =
     | CArr (prim_ty, exp_list) -> (
       ignore (typecheck_ty e c prim_ty);
       let exp_types = List.map (fun x -> typecheck_exp c x) exp_list in
-      ignore (List.fold_left (fun acc x -> acc && (subtype c x prim_ty)) true exp_types);
+      let all_subtypes = (List.fold_left (fun acc x -> acc && (subtype c x prim_ty)) true exp_types) in
+      if not all_subtypes then
+        type_error e "Array element type mismatch in expressions";
       (* no exceptions thrown through raise_error => valid*)
       TRef (RArray prim_ty) )
     | NewArr (prim_ty, len_exp, free_id, init_exp) -> (
@@ -211,7 +213,7 @@ let rec typecheck_exp (c : Tctxt.t) (e : Ast.exp node) : Ast.ty =
       let len_ty = typecheck_exp c len_exp in
       if not (len_ty = TInt) then
         type_error e "Length expression must be of type int";
-      let init_ty = typecheck_exp c init_exp in
+      let init_ty = typecheck_exp (Tctxt.add_local c free_id TInt) init_exp in
       if not (subtype (add_local c free_id TInt) init_ty prim_ty) then
         type_error e "Initializer expression must be of the array element type";
       TRef (RArray prim_ty) )
@@ -327,7 +329,7 @@ and typecheck_stmt (tc : Tctxt.t) (s:Ast.stmt node) (to_ret:ret_ty) : Tctxt.t * 
   match s.elt with
     Decl (id, rhs) -> (
       let rhs_ty = typecheck_exp tc rhs in
-      (match Tctxt.lookup_option id tc with
+      (match Tctxt.lookup_local_option id tc with
         | Some _ -> type_error s ("Variable "^ id ^ " is already defined in this scope")
         | None -> ());
       (Tctxt.add_local tc id rhs_ty, false)
@@ -335,6 +337,12 @@ and typecheck_stmt (tc : Tctxt.t) (s:Ast.stmt node) (to_ret:ret_ty) : Tctxt.t * 
     | Assn (lhs, rhs) -> (
       let lhs_ty = typecheck_exp tc lhs in
       let rhs_ty = typecheck_exp tc rhs in
+      (match lhs.elt with
+        | Id id_typ -> (match Tctxt.lookup_global_option id_typ tc with
+          | Some (TRef (RFun _)) -> 
+            if (Tctxt.lookup_local_option id_typ tc)=None then type_error s "Cannot assign to a global function id"
+          | _ -> ())
+        | _ -> ());
       if not (subtype tc rhs_ty lhs_ty) then
         type_error s "Assignment type mismatch";
       (tc, false)
@@ -446,7 +454,13 @@ let typecheck_tdecl (tc : Tctxt.t) id fs  (l : 'a Ast.node) : unit =
 let typecheck_fdecl (tc : Tctxt.t) (f : Ast.fdecl) (l : Ast.fdecl Ast.node) : unit =
   (* remove duplicate arguments? what*)
   (* todo: shadow args*)
-  let tc_with_params = List.fold_left (fun acc (ty, id) -> Tctxt.add_local acc id ty) tc f.args in
+  let tc_with_params = List.fold_left (fun acc (ty, id) -> 
+    match Tctxt.lookup_local_option id acc with
+      | Some _ -> (
+        {acc with locals = List.map (fun (uid, cur_ty) -> if uid = id then (uid, ty) else (uid, cur_ty)) (acc.locals)}
+      )
+      | None -> Tctxt.add_local acc id ty
+  ) tc f.args in
   let (final_tc, does_return) = typecheck_block tc_with_params f.body f.frtyp in
   if not does_return then
     type_error l ("Function "^ f.fname ^ " does not definitely return")
@@ -512,16 +526,17 @@ let create_function_ctxt (tc:Tctxt.t) (p:Ast.prog) : Tctxt.t =
 let create_global_ctxt (tc:Tctxt.t) (p:Ast.prog) : Tctxt.t =
   let global_decls_filter = List.filter (fun x -> match x with Ast.Gvdecl _ -> true | _ -> false) p in
   let global_decls = List.map (fun x -> match x with Ast.Gvdecl y -> y | _ -> failwith "unreachable") global_decls_filter in
+
   List.fold_left (fun acc dec -> (
     let g_name = dec.elt.name in
     let g_init = dec.elt.init in
-    let g_type = typecheck_exp acc g_init in
+    (* type check only with previous scope to avoid global vars refering to eachother*)
+    let g_type = typecheck_exp tc g_init in
     if (Tctxt.lookup_option g_name acc) <> None then
       type_error dec ("Global variable "^ g_name ^ " is already defined")
     else
       Tctxt.add_global acc g_name g_type
   )) tc global_decls
-
 
 (* This function implements the |- prog and the H ; G |- prog 
    rules of the oat.pdf specification.   
