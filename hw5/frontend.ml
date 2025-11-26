@@ -196,7 +196,16 @@ let oat_alloc_array ct (t:Ast.ty) (size:Ll.operand) : Ll.ty * operand * stream =
    - make sure to calculate the correct amount of space to allocate!
 *)
 let oat_alloc_struct ct (id:Ast.id) : Ll.ty * operand * stream =
-  failwith "TODO: oat_alloc_struct"
+  (* Compute byte size as 8 bytes per field (OAT values occupy 8 bytes on stack/heap) *)
+  let fields = TypeCtxt.lookup id ct in
+  let nbytes = Int64.of_int (8 * List.length fields) in
+  let raw_ty = Ptr I64 in
+  let ans_ty = cmp_ty ct @@ TRef (RStruct id) in
+  let raw_id = gensym "raw_struct" in
+  let ans_id = gensym "struct" in
+  ans_ty, Id ans_id, lift
+    [ raw_id, Call(raw_ty, Gid "oat_malloc", [(I64, Const nbytes)])
+    ; ans_id, Bitcast(raw_ty, Id raw_id, ans_ty) ]
 
 
 let str_arr_ty s = Array(1 + String.length s, I8)
@@ -276,7 +285,13 @@ let rec cmp_exp (tc : TypeCtxt.t) (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.ope
        of the array struct representation.
   *)
   | Ast.Length e ->
-    failwith "todo:implement Ast.Length case"
+    let arr_ty, arr_op, arr_code = cmp_exp tc c e in
+    let ptr_id = gensym "len_ptr" in
+    let ans_id = gensym "len" in
+    I64, Id ans_id,
+      arr_code >@ lift
+        [ ptr_id, Gep(arr_ty, arr_op, [Const 0L; Const 0L]) ]
+      >:: I(ans_id, Load(Ptr I64, Id ptr_id))
 
   | Ast.Index (e, i) ->
     let ans_ty, ptr_op, code = cmp_exp_lhs tc c exp in
@@ -313,7 +328,45 @@ let rec cmp_exp (tc : TypeCtxt.t) (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.ope
   | Ast.NewArr (elt_ty, e1, id, e2) ->    
     let _, size_op, size_code = cmp_exp tc c e1 in
     let arr_ty, arr_op, alloc_code = oat_alloc_array tc elt_ty size_op in
-    arr_ty, arr_op, size_code >@ alloc_code
+    let ll_elt_ty = cmp_ty tc elt_ty in
+
+    (* create an index local, hoisted to entry *)
+    let idx_alloc = gensym id in
+    let idx_load = gensym "idxload" in
+    let idx_val = gensym "idxval" in
+    let idx_next = gensym "idxnext" in
+    let idx_inc = gensym "idxinc" in
+
+    (* labels *)
+    let lcond = gensym "cond" in
+    let lbody = gensym "body" in
+    let lpost = gensym "post" in
+
+    (* compile initializer expression with index bound *)
+    let c_with_idx = Ctxt.add c id (Ptr I64, Id idx_alloc) in
+    let elt_op, elt_code = cmp_exp_as tc c_with_idx e2 ll_elt_ty in
+
+    (* GEP to element pointer uses current index value (loaded into idx_val) *)
+    let elem_ptr = gensym "elem_ptr" in
+
+    arr_ty, arr_op,
+      size_code >@ alloc_code
+      >:: E(idx_alloc, Alloca I64)
+      >:: I("",     Store (I64, Const 0L, Id idx_alloc))
+      >:: T (Br lcond)
+      >:: L lcond
+      >:: I(idx_load, Load(Ptr I64, Id idx_alloc))
+      >:: I(idx_inc, Icmp (Slt, I64, Id idx_load, size_op))
+      >:: T (Cbr (Id idx_inc, lbody, lpost))
+      >:: L lbody
+      >@ elt_code
+      >:: I(idx_val, Load(Ptr I64, Id idx_alloc))
+      >:: I(elem_ptr, Gep(arr_ty, arr_op, [Const 0L; Const 1L; Id idx_val]))
+      >:: I("", Store (ll_elt_ty, elt_op, Id elem_ptr))
+      >:: I(idx_next, Binop (Add, I64, Id idx_val, i64_op_of_int 1))
+      >:: I("", Store (I64, Id idx_next, Id idx_alloc))
+      >:: T (Br lcond)
+      >:: L lpost
 
    (* STRUCT TASK: complete this code that compiles struct expressions.
       For each field component of the struct
@@ -322,7 +375,22 @@ let rec cmp_exp (tc : TypeCtxt.t) (c:Ctxt.t) (exp:Ast.exp node) : Ll.ty * Ll.ope
        - store the resulting value into the structure
    *)
   | Ast.CStruct (id, l) ->
-    failwith "TODO: Ast.CStruct"
+    let ans_ty, ans_op, alloc_code = oat_alloc_struct tc id in
+    let fields = TypeCtxt.lookup id tc in
+    let add_field s f =
+      let fname = f.fieldName in
+      (* find initializer by field name in l *)
+      let exp = List.assoc fname l in
+      let ft_ll = cmp_ty tc f.ftyp in
+      let f_op, f_code = cmp_exp_as tc c exp ft_ll in
+      let idx = TypeCtxt.index_of_field id fname tc in
+      let ptr_id = gensym ("fld_" ^ fname) in
+      s >@ f_code >@ lift
+        [ ptr_id, Gep(ans_ty, ans_op, [Const 0L; Const (Int64.of_int idx)]) ]
+        >@ [I("", Store(ft_ll, f_op, Id ptr_id))]
+    in
+    let fld_code = List.fold_left add_field [] fields in
+    ans_ty, ans_op, alloc_code >@ fld_code
 
   | Ast.Proj (e, id) ->
     let ans_ty, ptr_op, code = cmp_exp_lhs tc c exp in
@@ -344,8 +412,16 @@ and cmp_exp_lhs (tc : TypeCtxt.t) (c:Ctxt.t) (e:exp node) : Ll.ty * Ll.operand *
      You will find the TypeCtxt.lookup_field_name function helpful.
   *)
   | Ast.Proj (e, i) ->
-    failwith "todo: Ast.Proj case of cmp_exp_lhs"
-
+    let base_ty, base_op, base_code = cmp_exp tc c e in
+    (* base_ty should be a pointer to Namedt; lookup returns field type and index *)
+    let f_ty_ast, idx = TypeCtxt.lookup_field_name
+        (match base_ty with
+         | Ptr (Namedt s) -> s
+         | Ptr (Struct _) -> failwith "Proj: unexpected anonymous struct"
+         | _ -> failwith "Proj: base not a pointer to struct") i tc in
+    let ll_f_ty = cmp_ty tc f_ty_ast in
+    let ptr_id = gensym "proj_ptr" in
+    ll_f_ty, Id ptr_id, base_code >@ lift [ ptr_id, Gep(base_ty, base_op, [Const 0L; Const idx]) ]
 
   (* ARRAY TASK: Modify this index code to call 'oat_assert_array_length' before doing the 
      GEP calculation. This should be very straightforward, except that you'll need to use a Bitcast.
@@ -359,13 +435,17 @@ and cmp_exp_lhs (tc : TypeCtxt.t) (c:Ctxt.t) (e:exp node) : Ll.ty * Ll.operand *
     let ans_ty = match arr_ty with 
       | Ptr (Struct [_; Array (_,t)]) -> t 
       | _ -> failwith "Index: indexed into non pointer" in
-    let ptr_id, tmp_id = gensym "index_ptr", gensym "tmp" in
+    let ptr_len = gensym "lenptr" in
+    let assert_call = gensym "assert" in
+    let ptr_id = gensym "index_ptr" in
     ans_ty, (Id ptr_id),
-    arr_code >@ ind_code >@ lift
-      [ptr_id, Gep(arr_ty, arr_op, [i64_op_of_int 0; i64_op_of_int 1; ind_op]) ]
-
-   
-
+    arr_code >@ ind_code
+    >@ lift [ ptr_len, Gep(arr_ty, arr_op, [Const 0L; Const 0L]) ]
+    >:: I(assert_call, Call(Void, Gid "oat_assert_array_length", [(Ptr I64, Id ptr_len); (I64, ind_op)]))
+    >@ lift [ ptr_id, Gep(arr_ty, arr_op, [Const 0L; Const 1L; ind_op]) ]
+  
+  
+  
   | _ -> failwith "invalid lhs expression"
 
 and cmp_call (tc : TypeCtxt.t) (c:Ctxt.t) (exp:Ast.exp node) (es:Ast.exp node list) : Ll.ty * Ll.operand * stream =
@@ -435,7 +515,25 @@ and cmp_stmt (tc : TypeCtxt.t) (c:Ctxt.t) (rt:Ll.ty) (stmt:Ast.stmt node) : Ctxt
          merge label after either block
   *)
   | Ast.Cast (typ, id, exp, notnull, null) ->
-    failwith "todo: implement Ast.Cast case"
+    let v_ty, v_op, v_code = cmp_exp tc c exp in
+    (* bitcast to i8* for null comparison *)
+    let tmp_ptr = gensym "cast_ptr" in
+    let is_null = gensym "isnull" in
+    let lnotnull, lnull, lmerge = gensym "notnull", gensym "null", gensym "merge" in
+    let alloc_id = gensym id in
+    let c_with_id = Ctxt.add c id (Ptr v_ty, Id alloc_id) in
+
+    c, v_code
+      >:: I(tmp_ptr, Bitcast(v_ty, v_op, Ptr I8))
+      >:: I(is_null, Icmp (Eq, Ptr I8, Id tmp_ptr, Null))
+      >:: T (Cbr (Id is_null, lnull, lnotnull))
+      >:: L lnotnull
+      >:: E(alloc_id, Alloca v_ty)
+      >:: I("", Store (v_ty, v_op, Id alloc_id))
+      >@ (cmp_block tc c_with_id rt notnull)
+      >:: T (Br lmerge)
+      >:: L lnull >@ (cmp_block tc c rt null) >:: T (Br lmerge)
+      >:: L lmerge
 
   | Ast.While (guard, body) ->
      let guard_ty, guard_op, guard_code = cmp_exp tc c guard in
@@ -591,7 +689,20 @@ let rec cmp_gexp c (tc : TypeCtxt.t) (e:Ast.exp node) : Ll.gdecl * (Ll.gid * Ll.
 
   (* STRUCT TASK: Complete this code that generates the global initializers for a struct value. *)  
   | CStruct (id, cs) ->
-    failwith "todo: Cstruct case of cmp_gexp"
+    let fields = TypeCtxt.lookup id tc in
+    let rec build fs acc_ginits acc_gs =
+      match fs with
+      | [] -> List.rev acc_ginits, acc_gs
+      | f::rest ->
+        let fname = f.fieldName in
+        let exp = List.assoc fname cs in
+        let gd, gs' = cmp_gexp c tc exp in
+        build rest (gd::acc_ginits) (gs' @ acc_gs)
+    in
+    let ginits, gs = build fields [] [] in
+    let ll_t = Namedt id in
+    let gid = gensym "global_struct" in
+    (Ptr ll_t, GGid gid), (gid, (ll_t, GStruct ginits)) :: gs
 
   | _ -> failwith "bad global initializer"
 
