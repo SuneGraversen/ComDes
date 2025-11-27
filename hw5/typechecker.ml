@@ -497,11 +497,12 @@ let create_struct_ctxt (p:Ast.prog) : Tctxt.t =
   let struct_decls_filter = List.filter (fun x -> match x with Ast.Gtdecl _ -> true | _ -> false) p in
   let struct_decls = List.map (fun x -> match x with Ast.Gtdecl y -> y | _ -> failwith "unreachable") struct_decls_filter in
   List.fold_left (fun acc dec -> (
-    ignore (typecheck_tdecl acc (fst dec.elt) (snd dec.elt) (dec));
     if (Tctxt.lookup_struct_option (fst dec.elt) acc) <> None then
       type_error dec ("Struct "^ (fst dec.elt) ^ " is already defined")
     else
-    Tctxt.add_struct acc (fst dec.elt) (snd dec.elt)
+    let new_ctxt = Tctxt.add_struct acc (fst dec.elt) (snd dec.elt) in
+    ignore (typecheck_tdecl new_ctxt (fst dec.elt) (snd dec.elt) (dec));
+    new_ctxt
   )) Tctxt.empty struct_decls
 
 let create_function_ctxt (tc:Tctxt.t) (p:Ast.prog) : Tctxt.t =
@@ -530,7 +531,6 @@ let create_global_ctxt (tc:Tctxt.t) (p:Ast.prog) : Tctxt.t =
   List.fold_left (fun acc dec -> (
     let g_name = dec.elt.name in
     let g_init = dec.elt.init in
-    (* type check only with previous scope to avoid global vars refering to eachother*)
     let g_type = typecheck_exp tc g_init in
     if (Tctxt.lookup_option g_name acc) <> None then
       type_error dec ("Global variable "^ g_name ^ " is already defined")
