@@ -88,6 +88,31 @@ module Make (Fact : FACT) (Graph : DFA_GRAPH with type fact := Fact.t) =
   struct
 
     let solve (g:Graph.t) : Graph.t =
-      failwith "TODO HW6: Solver.solve unimplemented"
+      let workset = ref (Graph.nodes g) in
+      let rec loop = function
+        | (g', None) -> g'
+        | (g', Some work_node) -> (
+
+            workset := Graph.NodeS.remove work_node !workset;
+            let old_out_fact = Graph.out g' work_node in
+            let pred_nodes = Graph.preds g' work_node in
+            let pred_facts =
+              Graph.NodeS.elements pred_nodes
+              |> List.map (Graph.out g')
+            in
+            let combined_fact = Fact.combine pred_facts in
+            let new_out_fact = Graph.flow g work_node combined_fact in
+            if Fact.compare new_out_fact old_out_fact <> 0 then
+              let g_new = Graph.add_fact work_node new_out_fact g' in
+              let succ_nodes = Graph.succs g' work_node in
+              workset := Graph.NodeS.union succ_nodes !workset;
+              loop (g_new, Graph.NodeS.choose_opt (!workset))
+            else
+              loop (g', Graph.NodeS.choose_opt (!workset))
+        )
+            in
+        
+        loop (g, Graph.NodeS.choose_opt (!workset))
+        
   end
 
