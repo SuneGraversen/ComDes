@@ -744,26 +744,34 @@ module UidMap  = struct
   let cardinal m = fold (fun _ _ acc -> acc + 1) m 0
 end
 
-let rec nempe_color (graph: UidSet.t UidMap.t) (avail: LocSet.t) (n_spilled: int) : (((uid * Alloc.loc) list) * int) =
-  (* Robust simplify/spill/select coloring.
+let rec nempe_color (preferences: Alloc.loc UidMap.t) (graph: UidSet.t UidMap.t) (avail: LocSet.t) (n_spilled: int) : (((uid * Alloc.loc) list) * int) =
+  (* Robust simplify/spill/select coloring with preference-based assignment.
+     - preferences: map from uid to preferred location (register or LVoid for no preference)
      - returns an association list (uid * loc) and updated spill count
   *)
   let k = LocSet.cardinal avail in
   if UidMap.cardinal graph = 0 then ([], n_spilled) else
   (* try to find a node with degree < k *)
+  
   let small_opt =
     UidMap.fold (fun u neigh acc ->
-      match acc with Some _ -> acc
-      | None -> if UidSet.cardinal neigh < k then Some u else None)
+      let d = UidSet.cardinal neigh in
+      if d < k then
+        match acc with
+        | None -> Some (u, d)
+        | Some (_, best_d) when d < best_d -> Some (u, d)
+        | _ -> acc
+      else acc)
       graph None
-  in
+    |> (function Some (u, _) -> Some u | None -> None)
+    in
   match small_opt with
   | Some u ->
     let neighbors = try UidMap.find u graph with Not_found -> UidSet.empty in
     let removed =
       UidMap.map (fun s -> UidSet.remove u s) (UidMap.remove u graph)
     in
-    let coloring, n_spilled_after = nempe_color removed avail n_spilled in
+    let coloring, n_spilled_after = nempe_color preferences removed avail n_spilled in
     (* collect used regs among neighbors that are in coloring *)
     let used_regs =
       UidSet.fold (fun v acc ->
@@ -780,7 +788,12 @@ let rec nempe_color (graph: UidSet.t UidMap.t) (avail: LocSet.t) (n_spilled: int
       Platform.verb @@ Printf.sprintf "spilled (no regs): %s -> slot %d\n" u slot;
       ((u, Alloc.LStk slot) :: coloring, n_spilled_after + 1)
     else
-      let loc = LocSet.choose avail_regs in
+      let loc =
+        try
+          let pref = UidMap.find u preferences in
+          if LocSet.mem pref avail_regs then pref else LocSet.choose avail_regs
+        with Not_found -> LocSet.choose avail_regs
+      in
       Platform.verb @@ Printf.sprintf "allocated: %s <- %s\n" (Alloc.str_loc loc) u;
       ((u, loc) :: coloring, n_spilled_after)
 
@@ -793,7 +806,7 @@ let rec nempe_color (graph: UidSet.t UidMap.t) (avail: LocSet.t) (n_spilled: int
         graph ("", -1)
     in
     let rest_graph = UidMap.remove pick graph in
-    let coloring, n_spilled_after = nempe_color rest_graph avail n_spilled in
+    let coloring, n_spilled_after = nempe_color preferences rest_graph avail n_spilled in
     let neighbors = try UidMap.find pick graph with Not_found -> UidSet.empty in
     let used_regs =
       UidSet.fold (fun v acc ->
@@ -809,7 +822,12 @@ let rec nempe_color (graph: UidSet.t UidMap.t) (avail: LocSet.t) (n_spilled: int
       Platform.verb @@ Printf.sprintf "spilled candidate: %s -> slot %d\n" pick slot;
       ((pick, Alloc.LStk slot)::coloring, n_spilled_after + 1)
     else
-      let loc = LocSet.choose avail_regs in
+      let loc =
+        try
+          let pref = UidMap.find pick preferences in
+          if LocSet.mem pref avail_regs then pref else LocSet.choose avail_regs
+        with Not_found -> LocSet.choose avail_regs
+      in
       Platform.verb @@ Printf.sprintf "allocated (from spill branch): %s <- %s\n" (Alloc.str_loc loc) pick;
       ((pick, loc)::coloring, n_spilled_after)
 
@@ -882,7 +900,29 @@ let better_layout (f:Ll.fdecl) (live:liveness) : layout =
                         |> remove (Alloc.LReg Rax)
                         |> remove (Alloc.LReg Rcx)
                        ) in
-  let (coloring, n_spilled) = nempe_color inter aval_regs 0 in 
+
+  (* Build preference map using fold_fdecl *)
+  let preferences =
+    fold_fdecl
+      (fun (prefs, arg_idx) (x, _) ->
+        let pref = match arg_reg arg_idx with
+          | Some r -> Alloc.LReg r
+          | None -> Alloc.LVoid
+        in
+        (UidMap.add x pref prefs, arg_idx + 1))
+      (fun prefs _ -> prefs)
+      (fun (prefs, arg_idx) (x, i) ->(
+        match i with
+        | Ll.Call (_,_,_) ->
+          (UidMap.add x (Alloc.LReg Rax) prefs, arg_idx)
+        | _ -> (prefs, arg_idx)
+      ))
+      (fun prefs _ -> prefs)
+      (UidMap.empty, 0) f
+    |> fst
+  in
+
+  let (coloring, n_spilled) = nempe_color preferences inter aval_regs 0 in 
 
   (* Build a complete location list: params, labels, and assigning uids.
      If a uid was not colored (shouldn't happen after filling inter), fall
