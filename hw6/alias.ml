@@ -34,8 +34,38 @@ type fact = SymPtr.t UidM.t
 
  *)
 let insn_flow ((u,i):uid * insn) (d:fact) : fact =
-  failwith "Alias.insn_flow unimplemented"
+  (* Helper Wrapper-Func for MayAlias*)
+  let mark_alias id s = UidM.add id SymPtr.MayAlias s in
 
+  match i with
+  | Alloca _ ->
+      UidM.add u SymPtr.Unique d
+  | Load (Ptr (Ptr _), _) ->
+      mark_alias u d
+  | Load _ -> d
+  | Bitcast (_, Id src, _)
+  | Gep (_, Id src, _) ->
+      d |> mark_alias u |> mark_alias src
+  | Gep (_, Gid _, _) ->
+      mark_alias u d
+  | Store (Ptr _, Id src, _) ->
+      mark_alias src d
+  | Store (_, Id _, _) -> d
+
+  | Call (ret_ty, _, args) ->
+      let state_ret =
+        match ret_ty with
+        | Ptr _ -> mark_alias u d
+        | _ -> d
+      in
+      let fold_args acc (arg_ty, arg_op) =
+        match arg_ty, arg_op with
+        | Ptr _, Id id -> mark_alias id acc
+        | _ -> acc
+      in
+      List.fold_left fold_args state_ret args
+  | _ ->
+      UidM.add u SymPtr.UndefAlias d
 
 (* The flow function across terminators is trivial: they never change alias info *)
 let terminator_flow t (d:fact) : fact = d
@@ -69,7 +99,17 @@ module Fact =
        join of two SymPtr.t facts.
     *)
     let combine (ds:fact list) : fact =
-      failwith "Alias.Fact.combine not implemented"
+      (* Helper Func for merge two symbolic pointers *)
+      let merge_val _ v1 v2 =
+        match v1, v2 with
+        | Some SymPtr.MayAlias, _ | _, Some SymPtr.MayAlias -> Some SymPtr.MayAlias
+        | Some SymPtr.Unique, Some SymPtr.Unique -> Some SymPtr.Unique
+        | Some _, Some _ -> Some SymPtr.UndefAlias
+        | None, x | x, None -> x
+      in
+      match ds with
+      | [] -> UidM.empty
+      | base :: rest -> List.fold_left (UidM.merge merge_val) base rest
   end
 
 (* instantiate the general framework ---------------------------------------- *)

@@ -21,10 +21,26 @@ open Datastructures
 
    Hint: Consider using List.filter
  *)
-let dce_block (lb:uid -> Liveness.Fact.t) 
+let dce_block (lb:uid -> Liveness.Fact.t)
               (ab:uid -> Alias.fact)
               (b:Ll.block) : Ll.block =
-  failwith "Dce.dce_block unimplemented"
+  let keep_instruction (u, i) =
+    let live_set = lb u in
+    match i with
+    | Call _ -> true
+    | Store (_, _, Gid _) -> true
+    | Store (_, _, Id ptr) ->
+        let ptr_live = UidS.mem ptr live_set in
+        let ptr_aliased =
+          match UidM.find ptr (ab u) with
+          | Alias.SymPtr.MayAlias -> true
+          | _ -> false
+        in
+        ptr_live || ptr_aliased
+    | _ ->
+        UidS.mem u live_set
+  in
+  { b with insns = List.filter keep_instruction b.insns }
 
 let run (lg:Liveness.Graph.t) (ag:Alias.Graph.t) (cfg:Cfg.t) : Cfg.t =
 
